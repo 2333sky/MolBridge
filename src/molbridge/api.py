@@ -2,7 +2,7 @@ import asyncio
 import csv
 import os
 import secrets
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from itertools import islice
 from typing import Annotated
 
@@ -11,9 +11,11 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from starlette.routing import Route
 
+from .geometry import geometry
 from .inspection import inspect_pdb
-from .models import Structure, Table, Task, schema
+from .models import Geometry, Structure, Table, Task, schema
 from .queue import Conflict, Queue
 
 
@@ -45,7 +47,15 @@ async def lifespan(app):
     runner = asyncio.create_task(q.run())
     app.state.runner = runner
     try:
-        yield
+        async with AsyncExitStack() as stack:
+            app.state.mcp = None
+            if os.getenv("MOLBRIDGE_MCP") == "1":
+                from .mcp import create_server
+
+                server = create_server(app)
+                app.state.mcp = server.streamable_http_app()
+                await stack.enter_async_context(server.session_manager.run())
+            yield
     finally:
         runner.cancel()
         with suppress(asyncio.CancelledError):
@@ -70,13 +80,33 @@ async def authorize(
     return request.app.state.queue
 
 
-app = FastAPI(title="MolBridge", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="MolBridge", version="0.3.0", lifespan=lifespan)
+
+
+class RemoteMCP:
+    async def __call__(self, scope, receive, send):
+        request = Request(scope)
+        remote = request.app.state.mcp
+        if remote is None:
+            response = Response(status_code=404)
+        else:
+            credentials = await HTTPBearer(auto_error=False)(request)
+            try:
+                await authorize(request, credentials)
+            except HTTPException as exc:
+                response = Response(status_code=exc.status_code, headers=exc.headers)
+            else:
+                return await remote(scope, receive, send)
+        await response(scope, receive, send)
+
+
+app.router.routes.append(Route("/mcp", RemoteMCP()))
 Store = Annotated[Queue, Depends(authorize)]
 
 
 @app.middleware("http")
 async def limit_body(request: Request, call_next):
-    if request.method == "POST":
+    if request.method == "POST" and request.url.path != "/mcp":
         size = request.headers.get("content-length", "")
         if (
             not size.isdigit()
@@ -111,6 +141,8 @@ async def health(request: Request):
 async def capabilities(q: Store):
     return {
         "engines": q.engines,
+        "amber_topologies": bool(os.getenv("MOLBRIDGE_AMBER_DIR")),
+        "streamable_mcp": os.getenv("MOLBRIDGE_MCP") == "1",
         "operations": [
             op
             for op in schema.json_schema()["discriminator"]["mapping"]
@@ -132,6 +164,16 @@ async def capabilities(q: Store):
         },
         "retention_s": q.retention,
     }
+
+
+@app.post("/v1/geometry")
+async def measure(query: Geometry, q: Store):
+    try:
+        return geometry(q.resolve(query))
+    except Conflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)[:200]) from exc
 
 
 @app.post("/v1/inspect")
@@ -187,7 +229,7 @@ async def table_page(
     job_id: str,
     table: Table,
     q: Store,
-    offset: Annotated[int, Query(ge=0, le=10000)] = 0,
+    offset: Annotated[int, Query(ge=0, le=100000)] = 0,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
 ):
     with q.artifact(job_id, table + ".csv").open(newline="") as f:

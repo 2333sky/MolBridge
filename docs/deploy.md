@@ -2,7 +2,7 @@
 
 ## 连接方式
 
-在服务器按 [快速开始](../README.md) 安装。生产环境可去掉 mcp 和 test 两个 extra。令牌要在重启间保持一致。将随机令牌存入受限的秘密文件，客户端通过安全渠道取得同一值。
+在服务器按 [快速开始](../README.md) 安装。生产环境可去掉 test，关闭远程 MCP 时也可去掉 mcp。令牌要在重启间保持一致。将随机令牌存入受限的秘密文件，客户端通过安全渠道取得同一值。
 
 1. **SSH** 适合少数研究者。保持默认监听地址，在客户端执行 `ssh -N -L 8787:127.0.0.1:8787 user@server`。第二个终端设置 MOLBRIDGE_TOKEN 和 `MOLBRIDGE_URL=http://127.0.0.1:8787`，运行 `python examples/client.py`。客户端只需 httpx 和示例脚本。
 2. **HTTPS** 适合共享部署。让 Caddy 或 Nginx 在内网域名终止 TLS，反代到 127.0.0.1:8787，保留 Authorization，限制请求体、连接数、速率和来源网络。Caddy 示例为 `molbridge.lab.example {\n reverse_proxy 127.0.0.1:8787\n}`（将换行符替换为实际换行）。使用机构证书或在各客户端安装受信任的 CA。客户端使用 HTTPS 根地址。示例客户端和 MCP 代理关闭了 HTTPX 环境代理，私有 CA 需加入其信任库。
@@ -14,6 +14,10 @@
 |---|---|---|
 | MOLBRIDGE_TOKEN | 必填 | 至少 32 个无空白 ASCII 字符，建议 32 随机字节转十六进制 |
 | MOLBRIDGE_HOST / MOLBRIDGE_PORT | 127.0.0.1 / 8787 | HTTP 监听 |
+| MOLBRIDGE_MCP | 关闭 | 设为 1 启用同端口 /mcp，需要 mcp extra |
+| MOLBRIDGE_MCP_HOSTS | 空 | 除本机回环地址外允许的 Host 值，用逗号分隔，保留实际端口（如有） |
+| MOLBRIDGE_AMBER_DIR | 关闭 | 仅管理员可写的本地拓扑目录，见[复合物接入](editing.md) |
+| OPENMM_PRECISION | 使用平台默认 | 支持 Precision 属性的平台可设 single、mixed 或 double |
 | MOLBRIDGE_DB | molbridge.sqlite | 本机可写文件，目录需存在，避免 NFS |
 | MOLBRIDGE_LIMIT | 16 | 运行与等待总数上限 |
 | MOLBRIDGE_WORKERS | 1 | 同时执行的进程数，与 HTTP 进程数无关 |
@@ -25,7 +29,11 @@
 | OPENMM_PLATFORM / TMOL_DEVICE | CPU / cpu | 原生平台与设备，由管理员指定 |
 | OPENMM_CPU_THREADS / OMP_NUM_THREADS | 2 / 2 | 工作进程的默认线程配置，部分库另有线程池 |
 
-CPU 约束文件仅适用于已测试组合。使用 GPU 时单独创建环境，按 [TMOL 安装说明](https://github.com/RosettaCommons/tmol) 匹配 torch、CUDA 和 tmol-ops，按 [OpenMM 文档](https://docs.openmm.org/latest/userguide/application/01_getting_started.html) 安装对应平台。先执行 `python -m openmm.testInstallation`，再用 OPENMM_PLATFORM=CUDA、TMOL_DEVICE=cuda 做小结构验收，核对结果平台。GPU 路径尚未经本项目测试。
+CPU 约束文件仅适用于已测试组合。使用 GPU 时单独创建环境，按 [TMOL 安装说明](https://github.com/RosettaCommons/tmol) 匹配 torch、CUDA 和 tmol-ops，按 [OpenMM 文档](https://docs.openmm.org/latest/userguide/application/01_getting_started.html) 安装对应平台。先执行 `python -m openmm.testInstallation`，再用 OPENMM_PLATFORM=CUDA、TMOL_DEVICE=cuda 做小结构验收，核对结果平台。在客户端运行 `python examples/check_devices.py --require-gpu`。它实际提交 1CRN OpenMM 能量与力、TMOL 分数与梯度。任一任务失败或未使用 CUDA 都会非零退出。查看 OpenMM Context 的 platform_properties 和 TMOL 的 GPU 型号、torch 及 CUDA 版本。若有多卡，应逐卡指定可见设备单独验收，队列不保证两个任务命中同一工作进程。本次仅验证 CPU 和设备不满足时的拒绝行为。
+
+## 远程 MCP
+
+服务启动前设置 `MOLBRIDGE_MCP=1`。通过 SSH 转发连接 `http://127.0.0.1:8787/mcp`，或使用内网 TLS 地址 `https://molbridge.lab.example/mcp`，后者需配置 `MOLBRIDGE_MCP_HOSTS=molbridge.lab.example` 并由代理保留 Host。客户端选择 Streamable HTTP，从秘密存储提供 `Authorization: Bearer <token>`。官方 SDK 的完整调用见 [test_mcp.py](../tests/test_mcp.py)。使用无状态 JSON 响应，任务状态保存在同一队列。SDK 限制请求体为 200 万字节，拒绝未许可的 Host 和带 Origin 的浏览器请求。不要把令牌嵌入网页。仅支持 OAuth 的客户端可通过本地 stdio 适配器连接。
 
 ## systemd 示例
 

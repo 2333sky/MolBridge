@@ -153,13 +153,14 @@ class Queue:
         if not isinstance(task.pdb, Reference):
             return task
         key = task.pdb.job_id
-        path = self.artifact(key, "final.pdb")
+        name = task.pdb.artifact
+        path = self.artifact(key, name)
         if path.stat().st_size > 1_000_000:
             raise Conflict("Structure exceeds inline PDB limit")
         raw = path.read_bytes()
         if (
             hashlib.sha256(raw).hexdigest()
-            != self.get(key)["artifacts"]["final.pdb"]["sha256"]
+            != self.get(key)["artifacts"][name]["sha256"]
         ):
             raise Conflict("Structure integrity failure")
         return type(task).model_validate(
@@ -178,6 +179,7 @@ class Queue:
                 return self.get(row["id"])
         if self.depth() >= self.limit:
             raise OverflowError
+        options = task.model_dump(exclude={"pdb", "operation"})
         parent = None
         if isinstance(task, Resume):
             parent = task.parent_job_id
@@ -188,6 +190,7 @@ class Queue:
         else:
             if isinstance(task.pdb, Reference):
                 parent = task.pdb.job_id
+                options["source_artifact"] = task.pdb.artifact
                 task = self.resolve(task)
             raw = task.pdb if isinstance(task.pdb, str) else chr(0).join(task.pdb)
             digest = hashlib.sha256(raw.encode()).hexdigest()
@@ -198,7 +201,7 @@ class Queue:
             (
                 key,
                 task.operation,
-                task.model_dump_json(exclude={"pdb", "operation"}),
+                json.dumps(options),
                 digest,
                 time.time(),
                 task.model_dump_json(),

@@ -33,6 +33,25 @@ class Client:
     def inspect(self, pdb):
         return self.http.post("inspect", json={"pdb": pdb}).raise_for_status().json()
 
+    def geometry(self, pdb, **query):
+        return (
+            self.http.post("geometry", json=dict(pdb=pdb, **query))
+            .raise_for_status()
+            .json()
+        )
+
+    def table(self, job_id, name, offset=0, limit=20):
+        if not name.isidentifier():
+            raise ValueError("Invalid table name")
+        return (
+            self.http.get(
+                f"jobs/{UUID(job_id).hex}/tables/{name}",
+                params=dict(offset=offset, limit=limit),
+            )
+            .raise_for_status()
+            .json()
+        )
+
     def submit(self, task, key=None):
         headers = {"Idempotency-Key": key or uuid4().hex}
         for attempt in range(2):
@@ -98,3 +117,48 @@ class Client:
             temp.close()
             os.replace(temp.name, path)
         return path
+
+
+class Editor:
+    """Single-client edit history. Each successful step can also serve as a branch point."""
+
+    def __init__(self, client, pdb):
+        self.client = client
+        self._history = [pdb]
+        self._index = 0
+
+    @property
+    def current(self):
+        return self._history[self._index]
+
+    def measure(self, **query):
+        return self.client.geometry(self.current, **query)
+
+    def apply(self, operation="openmm.edit", *, timeout=900, on_update=None, **options):
+        if operation in ("openmm.resume", "tmol.batch_score"):
+            raise ValueError("Editor requires a single-structure task")
+        job = self.client.submit(dict(operation=operation, pdb=self.current, **options))
+        done = self.client.wait(job["id"], timeout=timeout, on_update=on_update)
+        if "final.pdb" not in done["artifacts"]:
+            raise ValueError("No editable output")
+        if (
+            self._index == 0
+            and isinstance(self.current, str)
+            and "original.pdb" in done["artifacts"]
+        ):
+            self._history[0] = {"job_id": done["id"], "artifact": "original.pdb"}
+        self._history[self._index + 1 :] = [{"job_id": done["id"]}]
+        self._index += 1
+        return done
+
+    def undo(self):
+        if self._index == 0:
+            raise IndexError("No earlier revision")
+        self._index -= 1
+        return self.current
+
+    def redo(self):
+        if self._index + 1 >= len(self._history):
+            raise IndexError("No later revision")
+        self._index += 1
+        return self.current

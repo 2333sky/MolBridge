@@ -8,13 +8,22 @@ import os
 import random
 import time
 from collections import Counter
+from contextlib import nullcontext
 
+from .amber import load_topology
+from .editing import edit, residue_id
 from .inspection import inspect_pdb
-from .models import Dynamics, Energy, Minimize, Resume, select
-
-
-def residue_id(res):
-    return f"{res.chain.id.strip()}:{res.id}{res.insertionCode.strip()}"
+from .models import (
+    AmberTopology,
+    Bias,
+    Dynamics,
+    Edit,
+    Energy,
+    Minimize,
+    Resume,
+    select,
+)
+from .restraints import add_biases, freeze_outside, observation_indices, observe
 
 
 def alpha_carbons(topology):
@@ -57,21 +66,47 @@ def prepare(job, platform, progress):
         raise ValueError("OpenMM changed the input atom count while parsing")
     # A crystallographic cell does not define a solvated simulation box.
     model.topology.setPeriodicBoxVectors(None)
-    files = [
-        {
-            "ff14SB": "amber14/protein.ff14SB.xml",
-            "ff19SB": "amber19/protein.ff19SB.xml",
-        }[job.forcefield]
-    ]
-    if job.water:
-        files.append(files[0].split("/")[0] + "/tip3p.xml")
-    elif job.solvent != "vacuum":
-        files.append(f"implicit/{job.solvent}.xml")
-    ff = app.ForceField(*files)
+    amber = isinstance(job.forcefield, AmberTopology)
+    if amber:
+        ff = load_topology(job.forcefield.amber_sha256, model.topology)
+        files = ["prmtop:" + job.forcefield.amber_sha256]
+    else:
+        files = [
+            {
+                "amber14-all": "amber14-all.xml",
+                "amber19-all": "amber19-all.xml",
+                "ff14SB": "amber14/protein.ff14SB.xml",
+                "ff19SB": "amber19/protein.ff19SB.xml",
+            }[job.forcefield]
+        ]
+        if job.water:
+            files.append(
+                (
+                    "amber14"
+                    if job.forcefield in ("ff14SB", "amber14-all")
+                    else "amber19"
+                )
+                + "/tip3p.xml"
+            )
+        elif job.solvent != "vacuum":
+            files.append(f"implicit/{job.solvent}.xml")
+        ff = app.ForceField(*files)
     details = {"parameters": files, "input_atoms": model.topology.getNumAtoms()}
     if job.add_hydrogens:
         progress("hydrogens")
-        variants = model.addHydrogens(ff, pH=job.ph, platform=platform)
+        residues = list(model.topology.residues())
+        labels = [residue_id(r) for r in residues]
+        requested = [None] * len(residues)
+        for idx in select(labels, list(job.protonation)):
+            requested[idx] = job.protonation[labels[idx]]
+        variants = model.addHydrogens(
+            ff, pH=job.ph, variants=requested, platform=platform
+        )
+        if any(
+            wanted and wanted != got
+            for wanted, got in zip(requested, variants, strict=True)
+        ):
+            raise ValueError("OpenMM did not honor protonation override")
         details["variants"] = {
             residue_id(r): v
             for r, v in zip(model.topology.residues(), variants, strict=True)
@@ -118,11 +153,20 @@ def prepare(job, platform, progress):
         raise ValueError("Prepared system exceeds 60000 atoms")
     progress("parameterize")
     md = isinstance(job, Dynamics)
-    system = ff.createSystem(
-        model.topology, constraints=app.HBonds if md else None, **kwargs
-    )
+    kwargs["constraints"] = app.HBonds if md else None
+    if amber:
+        solvent = {"vacuum": None, "obc2": app.OBC2, "gbn2": app.GBn2}[job.solvent]
+        system = ff.createSystem(implicitSolvent=solvent, **kwargs)
+    else:
+        system = ff.createSystem(model.topology, **kwargs)
     if getattr(job, "ca_restraint", None):
         details["restrained_ca"] = restrain(system, model, job.ca_restraint)
+    if job.anchors or job.biases:
+        add_biases(system, model.topology, job)
+    if isinstance(job, Minimize) and job.movable_residues:
+        details["movable_atoms"] = freeze_outside(
+            system, model.topology, job.movable_residues
+        )
     if md:
         if job.pressure_bar is not None:
             barostat = mm.MonteCarloBarostat(
@@ -178,7 +222,7 @@ def aligned_ca(x, ref):
     return x @ u @ vt
 
 
-def dynamics(sim, job, out, progress, result):
+def dynamics(sim, job, out, progress, result, biases):
     import numpy as np
     import openmm as mm
     from openmm import app, unit
@@ -228,6 +272,9 @@ def dynamics(sim, job, out, progress, result):
     progress("dynamics", 0, job.steps)
     with (
         (out / "trajectory.dcd").open("wb") as stream,
+        (out / "biases.csv").open("w", newline="")
+        if biases
+        else nullcontext() as bias_file,
         (out / "observables.csv").open("w", newline="") as log,
     ):
         dcd = app.DCDFile(
@@ -237,6 +284,17 @@ def dynamics(sim, job, out, progress, result):
             firstStep=start + first,
             interval=interval,
         )
+        if biases:
+            bias_writer = csv.writer(bias_file)
+            bias_writer.writerow(
+                [
+                    "step",
+                    *[
+                        f"{i + 1}_" + ("angstrom" if len(b) == 2 else "degree")
+                        for i, b in enumerate(biases)
+                    ],
+                ]
+            )
         writer = csv.writer(log)
         writer.writerow(
             [
@@ -288,6 +346,10 @@ def dynamics(sim, job, out, progress, result):
             ]
             if not all(math.isfinite(v) for v in row if v is not None):
                 raise ValueError("Nonfinite dynamics observable")
+            if biases:
+                bias_writer.writerow(
+                    [sim.currentStep, *observe(sim.topology, state, biases)]
+                )
             writer.writerow(row)
             progress("dynamics", done, job.steps)
     sim.saveCheckpoint(str(out / "restart.chk"))
@@ -319,6 +381,15 @@ def openmm_task(job, out, progress, parent):
     from openmm import app, unit
 
     platform = mm.Platform.getPlatformByName(os.getenv("OPENMM_PLATFORM", "CPU"))
+    if precision := os.getenv("OPENMM_PRECISION"):
+        if (
+            precision not in {"single", "mixed", "double"}
+            or "Precision" not in platform.getPropertyNames()
+        ):
+            raise ValueError("OPENMM_PRECISION unsupported on the configured platform")
+        platform.setPropertyDefaultValue("Precision", precision)
+    if isinstance(job, Edit):
+        return edit(job, platform, progress)
     progress("build")
     if isinstance(job, Resume):
         sim, result = restart(parent, platform)
@@ -330,6 +401,25 @@ def openmm_task(job, out, progress, parent):
         openmm=mm.__version__,
         atoms=sim.system.getNumParticles(),
     )
+
+    biases = (
+        job.biases
+        if not isinstance(job, Resume)
+        else [Bias.model_validate(b) for b in result["protocol"].get("biases", [])]
+    )
+    biases = observation_indices(sim.topology, biases)
+    if biases:
+        result["initial_geometry"] = observe(
+            sim.topology, ctx.getState(positions=True), biases
+        )
+    platform = ctx.getPlatform()
+    result["platform"] = platform.getName()
+    result["platform_properties"] = {
+        name: platform.getPropertyValue(ctx, name)
+        for name in platform.getPropertyNames()
+        if name
+        in ("DeviceIndex", "DeviceName", "Precision", "Threads", "DeterministicForces")
+    }
     kj = unit.kilojoules_per_mole
     if not isinstance(job, Energy):
         result["initial_kj_mol"] = (
@@ -351,7 +441,7 @@ def openmm_task(job, out, progress, parent):
                 ctx.setVelocitiesToTemperature(
                     job.temperature_k * unit.kelvin, job.seed
                 )
-            dynamics(sim, job, out, progress, result)
+            dynamics(sim, job, out, progress, result, biases)
     elif job.components:
         result["components_kj_mol"] = {
             f"{i}.{force.getName()}": ctx.getState(energy=True, groups={i})
@@ -362,6 +452,8 @@ def openmm_task(job, out, progress, parent):
     forces = isinstance(job, Energy) and job.forces
     state = ctx.getState(energy=True, positions=True, forces=forces)
     result["potential_kj_mol"] = state.getPotentialEnergy().value_in_unit(kj)
+    if biases:
+        result["final_geometry"] = observe(sim.topology, state, biases)
     if forces:
         result["forces_kj_mol_nm"] = (
             state.getForces(asNumpy=True).value_in_unit(kj / unit.nanometer).tolist()

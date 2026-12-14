@@ -9,7 +9,8 @@ import time
 from pathlib import Path
 
 from .engines import ENGINES
-from .models import Resume, schema
+from .geometry import write_changes
+from .models import Edit, Pack, Resume, schema
 
 
 def describe(path):
@@ -47,6 +48,9 @@ def run(command, send):
 
     engine = job.operation.split(".")[0]
     result = ENGINES[engine](job, out, progress, parent)
+    if isinstance(job, (Edit, Pack)):
+        result["changes"] = write_changes(job.pdb, result["pdb"], out)
+        (out / "original.pdb").write_text(job.pdb)
     if "pdb" in result:
         (out / "final.pdb").write_text(result["pdb"])
     (out / "result.json").write_text(json.dumps(result, allow_nan=False))

@@ -77,3 +77,16 @@
 | 内联结果迫使 Agent 反复传坐标，重发重复计算 | 兼容 v1，加入引用、幂等键、长轮询、分页表和文件清单。只公布受控文件，独立预览降低可视化传输量。完整 JSON 保留旧行为，大数组优先流式下载 |
 | 旧版只保留末帧，无可核对的轨迹和重启状态 | 成功分段独立保存，父记录在子任务活动时保留。损坏拒绝重启。清单发布有预算，实际磁盘仍需操作系统配额 |
 | 令牌等价于整个组权限 | 新增 recent 后共享令牌可以枚举近期任务。仅限互信域。未实现多租户身份、对象授权、不可抵赖审计或恶意原生代码隔离 |
+
+## 0.3 引擎和交互复审
+
+本轮从用户希望保持不变的量出发区分计算。直接改角要求几何可预期，重排要求局部身份和构象可控，能量优化要求受力模型和自由度明确。为这些目标分别保留原始坐标编辑、离散构象打包、扭转最小化及力场计算。实际验收和反例见[开发记录](development.md)。
+
+| 上游实现与取舍 | 在服务中的处理 |
+|---|---|
+| [TMOL 原生替换实现](https://github.com/RosettaCommons/tmol/blob/38ed9ebe86e9d275d945600170d0dc6181a1935a/tmol/pack/_mutate.py) 用 PackerTask 表达位置身份和可采样的构象。普通打包默认采样器不足以重建侧链。单点辅助函数也无法同时表达多个目标、仅重排邻域和其余位点冻结 | 直接组合上游 PackerPalette、位置掩码、Dunbrack、FixedAAChiSampler 与 IncludeCurrentSampler。检查替换前后的身份和位置映射。明确指定采样区域，避免无意对整条蛋白重排 |
+| TMOL 1.1.0 的 FoldForest、MoveMap、run_kin_min 和可微评分模块支持坐标或扭转自由度。沿骨架联动可能超出用户选区 | 开放侧链扭转掩码，恢复未选区的浮点重建误差。评分梯度在固定 pose 的同一拓扑上求导，并以中心差分抽查。未将外部优化器、表达式或随机序列搜索作为远程入口 |
+| [OpenMM Modeller](https://docs.openmm.org/latest/api-python/generated/openmm.app.modeller.Modeller.html)、[PDBFixer](https://github.com/openmm/pdbfixer/blob/master/pdbfixer/pdbfixer.py) 和 [PyMOL editing](https://github.com/schrodinger/pymol-open-source/blob/f146d4c615b772e9aadf8bc65d8d8e5e2e264d67/modules/pymol/editing.py) 各自提供组分处理、模板修复及四原子交互 | 服务端使用 OpenMM 键图和坐标旋转，避免安装图形界面。检查中间键是否可独立切分。缺重原子时使用 PDBFixer 1.12 的 findMissingAtoms 与 addMissingAtoms。缺环需要额外结构证据，保持显式边界 |
+| [CustomTorsionForce](https://docs.openmm.org/latest/api-python/generated/openmm.openmm.CustomTorsionForce.html) 和原生键角力支持目标几何。直接平方角差会把跨 ±180° 的小偏差当作大角度 | 用 atan2 包裹扭转角偏差。单点、局部优化、MD、续算共用力和单位，按力组与独立公式对照。绝对位置偏置配合局部自由区实现拖动后拟合 |
+| [openmmforcefields](https://github.com/openmm/openmmforcefields/blob/0edd3bb8111b400db01f0a9666091bf8a9247baf/docs/userguide.md) 支持 OpenFF、GAFF 等模板生成，涉及明确的分子图、质子化、电荷方法与缓存。仅靠 HETATM 不能可靠决定这些信息 | 支持内置组合模板以及 [AmberPrmtopFile](https://docs.openmm.org/latest/api-python/generated/openmm.app.amberprmtopfile.AmberPrmtopFile.html) 载入已审核、固定拓扑。从 [openmmtools LysozymeImplicit](https://github.com/choderalab/openmmtools/blob/main/openmmtools/testsystems.py) 取独立样本。核对图只能识别部分错配，参数物理质量仍需人工审查 |
+| [Mol* 结构构建器](https://github.com/molstar/molstar/blob/2eb3f1c50a4786c1c480c1e09e24c6e28231d9f4/packages/plugin/core/src/state/builder/structure.ts) 按插件节点管理模型。PyMOL 的对象和命令需要留在界面线程。MCP [Python SDK](https://github.com/modelcontextprotocol/python-sdk) 支持 stateless Streamable HTTP | 共享任务 ID 和散列，历史由客户端管理，读取几何不经过长队列。坐标编辑仍会排队，支持逐次操作，暂不提供每个鼠标事件触发的实时力反馈。远程 MCP 使用同一鉴权和 HTTP 逻辑，浏览器通过独立的同源代理 |

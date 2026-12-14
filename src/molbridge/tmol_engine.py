@@ -6,7 +6,8 @@ import os
 import random
 
 from .inspection import inspect_pdb
-from .models import Batch, Cartesian, Relax, Score, select
+from .models import Batch, Cartesian, Pack, Relax, Score, select
+from .packing import chi_min, gradients, mask_for, pack
 
 
 def labels_for(pose):
@@ -67,6 +68,14 @@ def tmol_task(job, out, progress, parent):
     import torch
 
     device = torch.device(os.getenv("TMOL_DEVICE", "cpu"))
+    if device.type == "cuda":
+        if not torch.cuda.is_available() or not tmol.has_cuda():
+            raise RuntimeError(
+                "CUDA requested but PyTorch or TMOL CUDA runtime unavailable"
+            )
+        torch.cuda.set_device(
+            device.index if device.index is not None else torch.cuda.current_device()
+        )
     random.seed(job.seed)
     torch.manual_seed(job.seed)
 
@@ -83,6 +92,11 @@ def tmol_task(job, out, progress, parent):
             optimize_hydrogens=job.optimize_hydrogens,
             packer_seed=job.seed,
         )
+        if pose.coords.device.type != device.type or (
+            device.type == "cuda"
+            and pose.coords.device.index != torch.cuda.current_device()
+        ):
+            raise RuntimeError("TMOL coordinate tensor placed on unexpected device")
         if pose.max_n_blocks != audit["residues"]:
             raise ValueError(
                 "TMOL changed the residue count. Check water, ions and unsupported residues"
@@ -98,6 +112,9 @@ def tmol_task(job, out, progress, parent):
         "device": str(device),
         "torch": str(torch.__version__),
     }
+    if device.type == "cuda":
+        result["gpu_name"] = torch.cuda.get_device_name(device)
+        result["cuda_runtime"] = torch.version.cuda
     if isinstance(job, Batch):
         # Sort and split by padded cost, then restore the caller's ordering.
         poses = [load(text) for text in job.pdb]
@@ -133,25 +150,29 @@ def tmol_task(job, out, progress, parent):
 
     pose = load(job.pdb)
     labels = labels_for(pose)
-    if isinstance(job, (Cartesian, Relax)):
+    if isinstance(job, (Cartesian, Relax, Pack)):
         result["initial_score"] = function.render_whole_pose_scoring_module(pose)(
             pose.coords
         ).item()
-        if isinstance(job, Cartesian):
+        if isinstance(job, Pack):
+            pose, result["packed_residues"] = pack(
+                job, pose, function, labels, progress
+            )
+        elif isinstance(job, Cartesian):
             progress("minimize")
-            mask = None
-            if job.movable_residues:
-                movable = torch.zeros_like(pose.n_ats_per_block, dtype=torch.bool)
-                movable[0, select(labels, job.movable_residues)] = True
-                mask = torch.repeat_interleave(movable[0], pose.n_ats_per_block[0])[
+            selected = mask_for(pose, select(labels, job.movable_residues))
+            if job.space == "chi":
+                pose = chi_min(pose, function, selected, job.max_iterations)
+            else:
+                mask = torch.repeat_interleave(selected[0], pose.n_ats_per_block[0])[
                     None, :
                 ]
-            pose = tmol.run_cart_min(
-                pose,
-                function,
-                coord_mask=mask,
-                optimizer_kwargs={"max_iter": job.max_iterations},
-            )
+                pose = tmol.run_cart_min(
+                    pose,
+                    function,
+                    coord_mask=mask,
+                    optimizer_kwargs={"max_iter": job.max_iterations},
+                )
         else:
             progress("relax")
             pose = tmol.fast_relax(
@@ -186,5 +207,9 @@ def tmol_task(job, out, progress, parent):
                     writer.writerows(rows)
     if not torch.isfinite(pose.coords).all():
         raise ValueError("Invalid coordinates")
+    if isinstance(job, Score) and job.gradients:
+        result["max_gradient_score_per_angstrom"] = gradients(
+            pose, function, labels, out
+        )
     result["pdb"] = tmol.file_from_pose_stack(pose, file_format="pdb")
     return result
