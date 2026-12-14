@@ -1,83 +1,239 @@
-"""Single event-loop owner. Only committed queued jobs are replayed."""
+"""One SQLite owner, atomic FIFO claims and a configurable pool of killable workers."""
 
 import asyncio
 import fcntl
 import hashlib
 import json
 import os
+import re
+import shutil
 import sqlite3
 import sys
-import tempfile
 import time
+from contextlib import suppress
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from uuid import uuid4
 
 from .engines import ENGINES
+from .models import Reference, Resume
 
 
 def available():
     engines = {}
     for name in ENGINES:
-        try:
+        with suppress(PackageNotFoundError):
             engines[name] = version(name)
-        except PackageNotFoundError:
-            continue
     return engines
 
 
+class Conflict(ValueError):
+    """A reference or retry conflicts with a stored job."""
+
+
+class Worker:
+    def __init__(self, device, recycle):
+        self.device = device
+        self.recycle = recycle
+        self.process = None
+        self.jobs = 0
+        self.current = None
+
+    def kill(self):
+        if self.process and self.process.returncode is None:
+            with suppress(ProcessLookupError):
+                self.process.kill()
+
+    async def stop(self):
+        self.kill()
+        if self.process:
+            await self.process.wait()
+            self.process = None
+
+    async def start(self):
+        env = os.environ.copy()
+        env.pop("MOLBRIDGE_TOKEN", None)
+        env.setdefault("OPENMM_CPU_THREADS", "2")
+        env.setdefault("OMP_NUM_THREADS", "2")
+        if self.device is not None:
+            env["CUDA_VISIBLE_DEVICES"] = self.device
+        self.jobs = 0
+        self.process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "molbridge.worker",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            env=env,
+        )
+
+    async def execute(self, command, queue):
+        if not self.process or self.process.returncode is not None:
+            await self.start()
+        if queue.get(self.current)["status"] != "running":
+            await self.stop()
+            return {"error": "Cancelled"}
+        proc = self.process
+        proc.stdin.write(json.dumps(command).encode() + b"\n")
+        await proc.stdin.drain()
+        self.jobs += 1
+        while True:
+            line = await proc.stdout.readline()
+            if not line:
+                raise RuntimeError(f"Worker exited with code {await proc.wait()}")
+            event = json.loads(line)
+            if "progress" not in event:
+                return event
+            queue.progress(self.current, event["progress"])
+
+
 class Queue:
-    def __init__(self, path, limit, timeout, retention):
+    def __init__(
+        self, path, limit, timeout, retention, workers=1, recycle=24, artifact_mib=4096
+    ):
+        devices = os.getenv("MOLBRIDGE_CUDA_DEVICES", "")
+        ids = devices.split(",") if devices else [None] * workers
+        if devices and (
+            len(ids) != workers
+            or len(set(ids)) != workers
+            or not all(i.isdecimal() for i in ids)
+        ):
+            raise ValueError("Configure one unique CUDA device index per worker")
+        self.workers = [Worker(device, recycle) for device in ids]
         self.lock = open(path + ".lock", "a")
         fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.root = Path(path + ".artifacts").absolute()
+        self.root.mkdir(mode=0o700, exist_ok=True)
         self.db = sqlite3.connect(path, autocommit=True)
         self.db.row_factory = sqlite3.Row
         self.db.execute("""CREATE TABLE IF NOT EXISTS jobs(
           id TEXT PRIMARY KEY, status TEXT, operation TEXT, options TEXT, input_sha256 TEXT,
           created REAL, started REAL, finished REAL, engine_version TEXT,
           payload TEXT, result TEXT, error TEXT)""")
+        columns = {r["name"] for r in self.db.execute("PRAGMA table_info(jobs)")}
+        for column in (
+            "summary",
+            "artifacts",
+            "parent_id",
+            "retry_key",
+            "request_hash",
+        ):
+            if column not in columns:
+                self.db.execute(f"ALTER TABLE jobs ADD COLUMN {column} TEXT")
+        if "artifact_bytes" not in columns:
+            self.db.execute(
+                "ALTER TABLE jobs ADD COLUMN artifact_bytes INTEGER DEFAULT 0"
+            )
+        self.budget = artifact_mib * 1024**2
         self.db.execute(
             "CREATE INDEX IF NOT EXISTS queue_status ON jobs(status,created)"
         )
+        self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS retries ON jobs(retry_key)")
         self.db.execute(
             """UPDATE jobs SET status='failed',error='Service interrupted',
                         finished=?,payload=NULL WHERE status='running'""",
             (time.time(),),
         )
+        for folder in self.root.iterdir():
+            if (
+                re.fullmatch("[a-f0-9]{32}", folder.name)
+                and not self.db.execute(
+                    "SELECT 1 FROM jobs WHERE id=? AND status='succeeded'",
+                    (folder.name,),
+                ).fetchone()
+            ):
+                shutil.rmtree(folder, ignore_errors=True)
         self.limit, self.timeout, self.retention = limit, timeout, retention
-        self.process = None
-        self.current = None
         self.wakeup = asyncio.Event()
         self.engines = available()
+        self.progress_by_job = {}
+        self.events = {}
 
-    def submit(self, task):
-        count = self.db.execute(
-            "SELECT count(*) FROM jobs WHERE status IN ('queued','running')"
-        ).fetchone()[0]
-        if count >= self.limit:
+    def resolve(self, task):
+        if not isinstance(task.pdb, Reference):
+            return task
+        key = task.pdb.job_id
+        name = task.pdb.artifact
+        path = self.artifact(key, name)
+        if path.stat().st_size > 1_000_000:
+            raise Conflict("Structure exceeds inline PDB limit")
+        raw = path.read_bytes()
+        if (
+            hashlib.sha256(raw).hexdigest()
+            != self.get(key)["artifacts"][name]["sha256"]
+        ):
+            raise Conflict("Structure integrity failure")
+        return type(task).model_validate(
+            task.model_dump() | {"pdb": raw.decode("ascii")}
+        )
+
+    def submit(self, task, retry_key=None):
+        request_hash = hashlib.sha256(task.model_dump_json().encode()).hexdigest()
+        if retry_key:
+            row = self.db.execute(
+                "SELECT id,request_hash FROM jobs WHERE retry_key=?", (retry_key,)
+            ).fetchone()
+            if row:
+                if request_hash != row["request_hash"]:
+                    raise Conflict("Idempotency key already used with a different task")
+                return self.get(row["id"])
+        if self.depth() >= self.limit:
             raise OverflowError
+        options = task.model_dump(exclude={"pdb", "operation"})
+        parent = None
+        if isinstance(task, Resume):
+            parent = task.parent_job_id
+            meta = self.get(parent)
+            if "restart.chk" not in meta["artifacts"]:
+                raise Conflict("Expected completed MD checkpoint")
+            digest = meta["artifacts"]["restart.chk"]["sha256"]
+        else:
+            if isinstance(task.pdb, Reference):
+                parent = task.pdb.job_id
+                options["source_artifact"] = task.pdb.artifact
+                task = self.resolve(task)
+            raw = task.pdb if isinstance(task.pdb, str) else chr(0).join(task.pdb)
+            digest = hashlib.sha256(raw.encode()).hexdigest()
         key = uuid4().hex
         self.db.execute(
-            """INSERT INTO jobs(id,status,operation,options,input_sha256,created,payload)
-                          VALUES(?,'queued',?,?,?,?,?)""",
+            """INSERT INTO jobs(id,status,operation,options,input_sha256,created,payload,parent_id,retry_key,request_hash)
+                          VALUES(?,'queued',?,?,?,?,?,?,?,?)""",
             (
                 key,
                 task.operation,
-                task.model_dump_json(exclude={"pdb", "operation"}),
-                hashlib.sha256(
-                    (
-                        task.pdb if isinstance(task.pdb, str) else chr(0).join(task.pdb)
-                    ).encode()
-                ).hexdigest(),
+                json.dumps(options),
+                digest,
                 time.time(),
                 task.model_dump_json(),
+                parent,
+                retry_key,
+                request_hash,
             ),
         )
         self.wakeup.set()
         return self.get(key)
 
+    def stored_bytes(self):
+        return self.db.execute(
+            "SELECT COALESCE(SUM(artifact_bytes),0) FROM jobs"
+        ).fetchone()[0]
+
+    def depth(self):
+        return self.db.execute(
+            "SELECT count(*) FROM jobs WHERE status IN ('queued','running')"
+        ).fetchone()[0]
+
+    def recent(self, limit):
+        return [
+            dict(row)
+            for row in self.db.execute(
+                "SELECT id,status,operation,created,started,finished,parent_id FROM jobs ORDER BY created DESC LIMIT ?",
+                (limit,),
+            )
+        ]
+
     def get(self, key, include=False):
-        fields = "id,status,operation,options,input_sha256,created,started,finished,engine_version,error"
+        fields = "id,status,operation,options,input_sha256,created,started,finished,engine_version,error,parent_id,artifacts,summary"
         if include:
             fields += ",result"
         row = self.db.execute(
@@ -86,10 +242,39 @@ class Queue:
         if row is None:
             raise KeyError
         item = dict(row)
-        item["options"] = json.loads(item["options"])
-        if item.get("result"):
-            item["result"] = json.loads(item["result"])
+        for name in ("options", "summary", "artifacts"):
+            item[name] = json.loads(item[name] or "{}")
+        item["progress"] = self.progress_by_job.get(key)
+        if include:
+            if item["result"]:
+                item["result"] = json.loads(item["result"])
+            elif "result.json" in item["artifacts"]:
+                item["result"] = json.loads(
+                    (self.root / key / "result.json").read_text()
+                )
         return item
+
+    def artifact(self, key, name):
+        if name not in self.get(key)["artifacts"]:
+            raise KeyError
+        path = self.root / key / name
+        if not path.is_file():
+            raise KeyError
+        return path
+
+    async def wait(self, key, seconds):
+        if seconds and self.get(key)["status"] in ("queued", "running"):
+            event = self.events.setdefault(key, asyncio.Event())
+            with suppress(TimeoutError):
+                await asyncio.wait_for(event.wait(), seconds)
+
+    def notify(self, key):
+        if event := self.events.pop(key, None):
+            event.set()
+
+    def progress(self, key, info):
+        self.progress_by_job[key] = info
+        self.notify(key)
 
     def cancel(self, key):
         changed = self.db.execute(
@@ -97,89 +282,92 @@ class Queue:
                                WHERE id=? AND status IN ('queued','running')""",
             (time.time(), key),
         )
-        if changed.rowcount and self.current == key:
-            self.kill()
+        if changed.rowcount:
+            for worker in self.workers:
+                if worker.current == key:
+                    worker.kill()
+            self.notify(key)
         return self.get(key)
 
-    def kill(self):
-        if self.process and self.process.returncode is None:
-            try:
-                self.process.kill()
-            except ProcessLookupError:
-                pass
+    def expire(self):
+        rows = self.db.execute(
+            """DELETE FROM jobs WHERE finished < ? AND id NOT IN
+          (SELECT parent_id FROM jobs WHERE parent_id IS NOT NULL AND status IN ('queued','running'))
+          RETURNING id""",
+            (time.time() - self.retention,),
+        ).fetchall()
+        for row in rows:
+            shutil.rmtree(self.root / row["id"], ignore_errors=True)
 
-    async def execute(self, row):
-        env = os.environ.copy()
-        env.pop("MOLBRIDGE_TOKEN", None)
-        env.setdefault("OPENMM_CPU_THREADS", "2")
-        env.setdefault("OMP_NUM_THREADS", "2")
-        with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "output.json"
-            self.process = await asyncio.create_subprocess_exec(
-                sys.executable,
-                "-m",
-                "molbridge.worker",
-                str(out),
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.DEVNULL,
-                env=env,
-            )
-            try:
-                if self.get(row["id"])["status"] == "cancelled":
-                    return None, "Cancelled"
-                await asyncio.wait_for(
-                    self.process.communicate(row["payload"].encode()), self.timeout
+    async def consume(self, worker):
+        try:
+            while True:
+                self.expire()
+                row = self.db.execute(
+                    "SELECT * FROM jobs WHERE status='queued' ORDER BY created,rowid LIMIT 1"
+                ).fetchone()
+                if not row:
+                    self.wakeup.clear()
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(self.wakeup.wait(), 60)
+                    continue
+                key = worker.current = row["id"]
+                engine = row["operation"].split(".")[0]
+                self.db.execute(
+                    "UPDATE jobs SET status='running',started=?,engine_version=? WHERE id=?",
+                    (time.time(), self.engines.get(engine), key),
                 )
-                if self.process.returncode:
-                    return None, f"Worker exited with code {self.process.returncode}"
-                data = json.loads(out.read_text())
-                if "error" in data:
-                    return None, data["error"]
-                return json.dumps(data["result"]), None
-            finally:
-                self.kill()
-                await self.process.wait()
-                self.process = None
+                self.progress(key, {"stage": "starting"})
+                out = self.root / key
+                try:
+                    if self.stored_bytes() >= self.budget:
+                        raise ValueError("Artifact quota exceeded")
+                    out.mkdir(mode=0o700)
+                    command = {"payload": row["payload"], "out": str(out)}
+                    if row["operation"] == "openmm.resume":
+                        command["manifest"] = self.get(row["parent_id"])["artifacts"]
+                    async with asyncio.timeout(self.timeout):
+                        event = await worker.execute(command, self)
+                except TimeoutError:
+                    event = {"error": "Execution timeout"}
+                except Exception as exc:
+                    event = {"error": f"Worker failure: {exc}"[:600]}
+                error = event.get("error")
+                if error or worker.jobs >= worker.recycle:
+                    await worker.stop()
+                # No await between budget check and publication, even with many workers.
+                size = sum(
+                    info["bytes"] for info in event.get("artifacts", {}).values()
+                )
+                if size and self.stored_bytes() + size > self.budget:
+                    error = "Artifact quota exceeded"
+                    event = {}
+                    size = 0
+                changed = self.db.execute(
+                    """UPDATE jobs SET artifact_bytes=?,status=?,summary=?,artifacts=?,error=?,finished=?,payload=NULL
+                            WHERE id=? AND status='running'""",
+                    (
+                        size,
+                        "failed" if error else "succeeded",
+                        json.dumps(event.get("summary", {})),
+                        json.dumps(event.get("artifacts", {})),
+                        error,
+                        time.time(),
+                        key,
+                    ),
+                )
+                if error or not changed.rowcount:
+                    shutil.rmtree(out, ignore_errors=True)
+                worker.current = None
+                self.progress_by_job.pop(key, None)
+                self.notify(key)
+        finally:
+            await worker.stop()
 
     async def run(self):
-        while True:
-            self.db.execute(
-                "DELETE FROM jobs WHERE finished < ?", (time.time() - self.retention,)
-            )
-            row = self.db.execute(
-                "SELECT * FROM jobs WHERE status='queued' ORDER BY created,rowid LIMIT 1"
-            ).fetchone()
-            if not row:
-                self.wakeup.clear()
-                try:
-                    await asyncio.wait_for(self.wakeup.wait(), 60)
-                except TimeoutError:
-                    pass
-                continue
-            self.current = row["id"]
-            engine = row["operation"].split(".")[0]
-            self.db.execute(
-                "UPDATE jobs SET status='running',started=?,engine_version=? WHERE id=?",
-                (time.time(), self.engines.get(engine), self.current),
-            )
-            try:
-                result, error = await self.execute(row)
-            except TimeoutError:
-                result, error = None, "Execution timeout"
-            except Exception as exc:
-                result, error = None, f"Worker failure: {type(exc).__name__}"
-            self.db.execute(
-                """UPDATE jobs SET status=?,result=?,error=?,finished=?,payload=NULL
-                            WHERE id=? AND status='running'""",
-                (
-                    "failed" if error else "succeeded",
-                    result,
-                    error,
-                    time.time(),
-                    self.current,
-                ),
-            )
-            self.current = None
+        async with asyncio.TaskGroup() as group:
+            for worker in self.workers:
+                group.create_task(self.consume(worker))
 
     def close(self):
         self.db.close()

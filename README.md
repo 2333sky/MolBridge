@@ -1,43 +1,156 @@
 # MolBridge
 
-在一台私有 Linux 服务器上运行 OpenMM 和 TMOL。局域网内的科研脚本、可视化程序和 MCP 客户端可以提交结构、轮询进度、取消任务并取回结果。客户端无需安装计算引擎。适用于同一信任域的小组，共享一个令牌和一条队列。
+**A self-hosted molecular computing service for interactive structure editing, protein modeling and molecular simulation.**
 
-[部署与运维](docs/deploy.md) · [API、MCP 和集成](docs/api.md) · [调研与架构决策](docs/research.md) · [测试与扩展](docs/development.md)
+[简体中文](README.zh-CN.md) · [Editing guide](docs/editing.md) · [Deployment](docs/deploy.md) · [API & MCP](docs/api.md) · [Validation](docs/development.md) · [Design decisions](docs/research.md)
 
-| 操作 | 计算与输出 |
-|---|---|
-| `openmm.energy` | 单点势能，可选逐原子力 |
-| `openmm.minimize` | 局部能量最小化，初末势能与末态 PDB |
-| `openmm.md` | Langevin Middle 短程动力学，初末势能、时间与末帧 |
-| `tmol.score` | beta2016 整体打分和引擎导出的 PDB |
-| `tmol.batch_score` | 1–16 个结构合成 PoseStack，按输入顺序返回总分和加权分项 |
-| `tmol.minimize` | beta2016 笛卡尔最小化，初末打分和末态 PDB |
+MolBridge makes [TMOL](https://github.com/RosettaCommons/tmol) and [OpenMM](https://github.com/openmm/openmm) available over a private network. Run the native computing engines on a Linux server; use Python, PyMOL, Mol* or an MCP-compatible agent from other machines without installing the engines locally.
 
-## 在 CPU 上运行
+**Status: v0.3.0 · early research software.** Native CPU workflows and local HTTP/MCP integration have been tested. CUDA deployment is configurable but has not yet been validated on physical GPUs.
 
-已验证 Linux x86-64、CPython 3.12 和 [uv](https://docs.astral.sh/uv/)。先用自带的合成三甘氨酸跑通服务。以下命令在同一个 Bash 会话中执行。
+## Why MolBridge?
+
+- **Interactive modeling:** mutate residues, repack neighboring side chains, edit torsion angles and optimize selected regions.
+- **Cross-engine workflows:** reuse a TMOL-edited structure in OpenMM, keep original and resulting coordinates, and navigate editing history.
+- **Remote computation:** a shared job queue, reusable workers, configurable CPU/GPU devices, progress reporting, cancellation and verified artifact downloads.
+- **Multiple clients:** REST, Python SDK, native Streamable HTTP MCP and a local stdio adapter. Example integrations for PyMOL and Mol* are included.
+
+```mermaid
+flowchart TD
+    A[Python / PyMOL / Mol*] --> B[REST API]
+    C[AI agent] --> D[MCP Streamable HTTP]
+    D --> B
+    B --> E[Job queue and artifact store]
+    E --> F[Reusable workers]
+    F --> G[TMOL]
+    F --> H[OpenMM]
+    E --> I[Structures, energies, trajectories and checkpoints]
+```
+
+## Capabilities
+
+| Engine / operation | What it does |
+| --- | --- |
+| `tmol.score` | beta2016 total score, weighted terms, optional residue/pair decomposition and Cartesian gradients |
+| `tmol.batch_score` | Batched scoring of structures with size-aware grouping |
+| `tmol.edit` | Single/multiple specified substitutions, local rotamer packing, optional neighboring shell and chi optimization |
+| `tmol.minimize` | Cartesian or side-chain torsional minimization, optional residue selection |
+| `tmol.relax` | Native FastRelax |
+| `openmm.edit` | Component selection, missing heavy-atom repair, position/torsion edits and chain translation |
+| `openmm.energy` | Potential energy, optional atomic forces and Force-group components |
+| `openmm.minimize` | Global or selected-region optimization, optional positional and geometric restraints |
+| `openmm.md` | Langevin dynamics, vacuum/implicit solvent or TIP3P/PME, optional pressure control; trajectories and observables |
+| `openmm.resume` | Continue a completed MD segment from its checkpoint |
+
+Structure inspection, geometry measurements, job references, undo/redo in the SDK editor, and artifact hashes support reproducible workflows. See the [API reference](docs/api.md) for parameters and limits; the [editing guide](docs/editing.md) explains the scientific meaning of selections and restraints.
+
+## Quick start (CPU)
+
+Tested on Linux x86-64, Python 3.12, TMOL 1.1.0 and OpenMM 8.6.1. Install [uv](https://docs.astral.sh/uv/) first.
 
 ```bash
 git clone https://github.com/2333sky/MolBridge.git
 cd MolBridge
 uv venv --python 3.12
 source .venv/bin/activate
-uv pip install --torch-backend cpu -c constraints-cpu.txt '.[server,openmm,tmol,mcp,test]'
+uv pip install --torch-backend cpu -c constraints-cpu.txt '.[server,openmm,tmol,mcp]'
 umask 077
 export MOLBRIDGE_TOKEN="$(python -c 'import secrets; print(secrets.token_hex(32))')"
-molbridge &
-server_pid=$!
-until curl -fsS http://127.0.0.1:8787/health; do kill -0 "$server_pid" || break; sleep 1; done
-python examples/client.py > job.json
-python - <<'PY'
-import json, pathlib
-r = json.load(open("job.json"))["result"]
-print(r["initial_kj_mol"], "->", r["potential_kj_mol"], "kJ/mol")
-pathlib.Path("minimized.pdb").write_text(r["pdb"])
-PY
-kill "$server_pid"
+export MOLBRIDGE_MCP=1
+molbridge
 ```
 
-运行时访问 [Swagger UI](http://127.0.0.1:8787/docs) 或获取 `/openapi.json`。远程机器可通过 [SSH 转发或 HTTPS](docs/deploy.md) 调用。测试命令为 `pytest -q`。仅启用 OpenMM 可安装 `'.[server,openmm]'`。仅做 MCP 客户端可安装 `'.[mcp]'`。
+The server listens on `127.0.0.1:8787` by default. Keep this process running. In another terminal, activate the same environment and set the same token securely.
 
-**科研边界**　首版以单模型、标准蛋白 PDB 为验证范围。OpenMM 使用非周期体系，支持真空或 OBC2 隐式溶剂。TMOL 分数与 kJ/mol 不可互换。输入前请确认质子化、端基、缺失重原子和链断点。程序不会自动修补缺失环区或为未知配体生成参数。动力学只保存末帧，不能据此推断平衡性质。示例只验证计算链路。
+```bash
+export MOLBRIDGE_URL=http://127.0.0.1:8787
+curl -fsS "$MOLBRIDGE_URL/health"
+python examples/check_devices.py
+python examples/research.py
+```
+
+The device check submits real computations to both engines. The research example uses 1CRN and 1UBQ and saves verified artifacts in `runs/<job_id>/`. Interactive API documentation is available at [localhost:8787/docs](http://127.0.0.1:8787/docs).
+
+For remote or GPU deployment, follow the [deployment guide](docs/deploy.md). Install compatible native CUDA packages in a separate environment; then configure `OPENMM_PLATFORM=CUDA` and `TMOL_DEVICE=cuda` and run `python examples/check_devices.py --require-gpu` from the client. A CPU-only installation does not become GPU-enabled merely by changing environment variables.
+
+## Python: mutate and refine a protein
+
+On the client machine, the base package is sufficient (Python 3.12+):
+
+```bash
+pip install git+https://github.com/2333sky/MolBridge.git
+```
+
+Set `MOLBRIDGE_URL` to your server's base URL and `MOLBRIDGE_TOKEN` to its token. This example uses the included 1UBQ structure; change the input path and residue IDs for your own structure.
+
+```python
+from pathlib import Path
+from molbridge.client import Client, Editor
+
+with Client() as client:
+    editor = Editor(client, Path("tests/data/1UBQ.pdb").read_text())
+    mutant = editor.apply(
+        "tmol.edit",
+        replacements=[dict(residue="A:6", expected="LYS", identity="SER")],
+        shell_angstrom=3,
+        chi_iterations=8,
+    )
+    refined = editor.apply(
+        "openmm.minimize",
+        movable_residues=["A:5", "A:6", "A:7"],
+        solvent="gbn2",
+        max_iterations=100,
+    )
+    client.download(refined["id"], "final.pdb", "refined.pdb")
+    editor.undo()
+    editor.redo()
+```
+
+The two engines use different energy models; the TMOL score is not an OpenMM energy or a mutation free energy.
+
+## Connect other tools
+
+| Client | Integration |
+| --- | --- |
+| REST | Bearer-authenticated `/v1/jobs`, `/v1/geometry`, artifact endpoints and OpenAPI |
+| MCP | Enable `MOLBRIDGE_MCP=1`; connect to `/mcp` using Streamable HTTP and the Bearer token. For remote hosts, configure `MOLBRIDGE_MCP_HOSTS`. The stdio adapter remains available. |
+| PyMOL | Run [examples/pymol_editor.py](examples/pymol_editor.py); use `mb_start`, `mb_replace`, `mb_repack`, `mb_minimize`, `mb_poll` and undo/redo commands. |
+| Mol* | Import [examples/molstar.mjs](examples/molstar.mjs) into an existing application; use a same-origin authenticated proxy. |
+| Python | `molbridge.client.Client` and `Editor`; no native calculation libraries required on clients. |
+
+The viewer integrations are scripts/modules, not standalone graphical applications. See [editing examples](docs/editing.md). For LAN access, prefer SSH forwarding or a TLS reverse proxy; do not expose a shared token or private structures over an untrusted network.
+
+## Validation and limitations
+
+The repository reports **28 passing Python tests** in the v0.3 CPU environment. Validation includes native scoring and finite-difference gradients, residue substitutions, fixed-region optimization, short explicit-solvent MD with checkpoint continuation, DNA parameterization, and a preparameterized protein–ligand example. Headless PyMOL and Mol* parser round trips and local Streamable HTTP MCP were exercised.
+
+- Input is single-model PDB; mmCIF and arbitrary ligand parameterization are not implemented.
+- Nonstandard chemistry, metal coordination and covalent ligands require method-specific validation. The heme example tests component extraction, not metal-center energetics.
+- Preparameterized nonperiodic Amber complexes require an administrator-approved topology matching the input atoms and bonds.
+- Short simulations validate the workflow, not equilibration or physical prediction accuracy.
+- CUDA hardware, multi-host TLS deployments, desktop GUI/WebGL behavior and production-scale load have not been validated.
+- Shared-token access is intended for a trusted research group, not a multi-tenant public service. Review retention, resource limits and network security before deployment.
+
+For reproduction instructions and numerical checks, see [validation records](docs/development.md).
+
+## Development
+
+```bash
+uv pip install --torch-backend cpu -c constraints-cpu.txt -e '.[server,openmm,tmol,mcp,test]'
+pytest -q
+ruff check .
+ruff format --check .
+node tests/viewer.mjs
+```
+
+The Node test requires Node 18+. See [development](docs/development.md) for optional native/viewer integration tests and how to add an engine. Upstream engines remain responsible for the underlying scientific methods.
+
+## Documentation
+
+- [Deployment and GPU checks (中文)](docs/deploy.md)
+- [REST, MCP and client API (中文)](docs/api.md)
+- [Interactive editing examples (中文)](docs/editing.md)
+- [Validation and extension guide (中文)](docs/development.md)
+- [Related projects and architecture decisions (中文)](docs/research.md)
+
+The project has not yet selected a repository-wide license. Consult the respective upstream licenses before redistribution.

@@ -23,6 +23,10 @@ async def exercise(env):
             "submit",
             "status",
             "cancel",
+            "recent",
+            "read_table",
+            "inspect_structure",
+            "measure_geometry",
         }
 
         async def call(name, **args):
@@ -45,6 +49,18 @@ async def exercise(env):
                 break
             await asyncio.sleep(0.1)
         assert job["result"]["atoms"] == 24, job
+        md = await call(
+            "submit",
+            task={"operation": "openmm.md", "pdb": {"job_id": job["id"]}, "steps": 5},
+        )
+        while md["status"] in ("running", "queued"):
+            md = await call("status", job_id=md["id"], wait_s=5)
+        page = await call("read_table", job_id=md["id"], table="observables", limit=2)
+        assert page["next_offset"] == 2 and page["rows"][1]["step"] == "2"
+        assert (await call("recent", limit=1))["jobs"][0]["id"] == md["id"]
+        assert (
+            await call("inspect_structure", structure={"pdb": {"job_id": job["id"]}})
+        )["atoms"] == 24
 
 
 @pytest.mark.native
@@ -61,6 +77,7 @@ def test_mcp(tmp_path):
         | env
         | {
             "MOLBRIDGE_PORT": port,
+            "MOLBRIDGE_MCP": "1",
             "MOLBRIDGE_HOST": "127.0.0.1",
             "MOLBRIDGE_DB": "test.db",
         },
@@ -75,7 +92,68 @@ def test_mcp(tmp_path):
                     time.sleep(0.1)
             else:
                 pytest.fail("Server did not start")
+            assert client.post(url + "/mcp", json={}).status_code == 401
+            headers = {"Authorization": "Bearer " + env["MOLBRIDGE_TOKEN"]}
+            assert (
+                client.post(
+                    url + "/mcp",
+                    json={},
+                    headers=headers | {"Origin": "https://example.org"},
+                ).status_code
+                == 403
+            )
+            assert (
+                client.post(
+                    url + "/mcp", json={}, headers=headers | {"Host": "example.org"}
+                ).status_code
+                == 421
+            )
         asyncio.run(exercise(env))
+        asyncio.run(remote(url, headers))
     finally:
         proc.terminate()
         proc.wait(timeout=10)
+
+
+async def remote(url, headers):
+    from mcp.client.streamable_http import streamable_http_client
+
+    async with httpx.AsyncClient(headers=headers, trust_env=False) as http:
+        async with (
+            streamable_http_client(url + "/mcp", http_client=http) as streams,
+            ClientSession(*streams[:2]) as client,
+        ):
+            await client.initialize()
+            assert len((await client.list_tools()).tools) == 8
+
+            async def call(name, **args):
+                response = await client.call_tool(name, args)
+                assert not response.isError, response.content
+                return response.structuredContent
+
+            assert (await call("capabilities"))["streamable_mcp"]
+            job = await call(
+                "submit",
+                task=dict(
+                    operation="openmm.edit",
+                    pdb=Path("tests/data/1UBQ.pdb").read_text(),
+                    moves=[
+                        dict(
+                            kind="torsion",
+                            atoms=["A:6:N", "A:6:CA", "A:6:CB", "A:6:CG"],
+                            degrees=60,
+                        )
+                    ],
+                ),
+            )
+            while job["status"] in ("queued", "running"):
+                job = await call("status", job_id=job["id"], wait_s=2)
+            assert job["status"] == "succeeded", job
+            result = await call(
+                "measure_geometry",
+                query=dict(
+                    pdb={"job_id": job["id"]},
+                    measurements=[["A:6:N", "A:6:CA", "A:6:CB", "A:6:CG"]],
+                ),
+            )
+            assert result["measurements"][0]["value"] == pytest.approx(60, abs=0.1)
