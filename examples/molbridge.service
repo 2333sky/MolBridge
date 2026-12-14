@@ -1,0 +1,22 @@
+[Unit]
+Description=MolBridge private calculation queue
+After=network.target
+
+[Service]
+User=molbridge
+Group=molbridge
+StateDirectory=molbridge
+WorkingDirectory=/var/lib/molbridge
+Environment=HOME=/var/lib/molbridge
+EnvironmentFile=/etc/molbridge.env
+ExecStart=/opt/MolBridge/.venv/bin/molbridge
+Restart=on-failure
+UMask=0077
+PrivateTmp=yes
+ProtectSystem=strict
+NoNewPrivileges=yes
+MemoryMax=6G
+TasksMax=128
+
+[Install]
+WantedBy=multi-user.target

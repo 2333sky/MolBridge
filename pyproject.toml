@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "molbridge"
+version = "0.1.0"
+description = "Private molecular calculation queue for HTTP and MCP clients"
+requires-python = ">=3.12"
+dependencies = ["pydantic>=2.11,<3", "httpx>=0.28,<1"]
+
+[project.optional-dependencies]
+server = ["fastapi>=0.115,<1", "uvicorn>=0.34,<1"]
+openmm = ["openmm==8.6.1"]
+tmol = ["tmol==1.1.0"]
+mcp = ["mcp>=1.26,<2"]
+test = ["pytest>=8,<10", "ruff"]
+
+[project.scripts]
+molbridge = "molbridge.api:main"
+molbridge-mcp = "molbridge.mcp:main"
+
+[tool.pytest.ini_options]
+markers = ["native: runs real molecular engines"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
