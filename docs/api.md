@@ -1,80 +1,86 @@
-# 接口和客户端
+# HTTP v1、MCP 和交互集成
 
-## HTTP v1
+## 第一次提交
 
-除健康检查和接口文档外，携带 `Authorization: Bearer <MOLBRIDGE_TOKEN>`。请求使用 JSON。可将下面的命令放在启动服务后的终端运行。
+启动服务后，在装有 MolBridge 基础包的客户端设置 `MOLBRIDGE_URL` 与 `MOLBRIDGE_TOKEN`。下面在仓库根目录运行。网络等待应放到 GUI 线程之外。
 
-```bash
-base=${MOLBRIDGE_URL:-http://127.0.0.1:8787}
-auth="Authorization: Bearer $MOLBRIDGE_TOKEN"
-curl -fsS -H "$auth" "$base/v1/capabilities"
-python -c 'import json; print(json.dumps(dict(operation="tmol.score",pdb=open("examples/gly.pdb").read())))' > task.json
-id=$(curl -fsS -H "$auth" -H 'Content-Type: application/json' --data-binary @task.json "$base/v1/jobs" | python -c 'import json,sys; print(json.load(sys.stdin)["id"])')
-curl -fsS -H "$auth" "$base/v1/jobs/$id"
-# 完成后
-curl -fsS -H "$auth" "$base/v1/jobs/$id?include_result=true"
+```python
+from pathlib import Path
+from molbridge.client import Client
+
+with Client() as c:
+    pdb = Path("tests/data/1CRN.pdb").read_text()
+    print(c.inspect(pdb))
+    job = c.submit(
+        dict(operation="tmol.score", pdb=pdb, per_residue=True, top_pairs=10)
+    )
+    done = c.wait(job["id"], on_update=lambda j: print(j["progress"]))
+    print(done["summary"])
+    c.download(job["id"], "residues.csv", "crn-residues.csv")
+    child = c.submit(
+        dict(
+            operation="tmol.minimize",
+            pdb={"job_id": job["id"]},
+            movable_residues=["A:4", "A:5"],
+        )
+    )
+    c.wait(child["id"])
+    c.download(child["id"], "final.pdb", "local.pdb")
 ```
+
+[完整示例](../examples/research.py) 包含 MD 和续算。SDK 的 submit 在传输错误时用同一键重试一次。要在进程重启后重发同一请求，请显式传入持久化的唯一 `key`。wait 超时不取消计算。download 验证长度和散列后替换本地目标。
+
+## HTTP 合同
+
+除健康检查和接口文档外，携带 `Authorization: Bearer <MOLBRIDGE_TOKEN>`。请求使用 JSON。完整模型及上下限见 [models.py](../src/molbridge/models.py) 和服务的 `/openapi.json`。
 
 | 请求 | 行为 |
 |---|---|
-| GET /health | 进程和队列循环是否存活 |
-| GET /v1/capabilities | 已安装的包和版本、可提交操作、容量、执行时限和保留时间。未探测驱动或实际加载原生库 |
-| POST /v1/jobs | 202 返回包含 id 的 queued 记录。每次提交都会新建任务 |
-| GET /v1/jobs/{id} | 默认只取元数据。加 `?include_result=true` 返回 result，未成功时为 null |
-| DELETE /v1/jobs/{id} | 取消排队或执行中的任务，终态保持不变。不会擦除归档 |
+| GET /health | 检查控制进程和调度循环 |
+| GET /v1/capabilities | 已安装包版本、操作、平台配置、并发、排队与执行总量、时限和存储预算。未探测驱动 |
+| POST /v1/inspect | 传 `{"pdb":...}`。按链统计残基，检查 N、CA、C、O 及同链相邻 C–N 距离是否在 1.0–1.8 Å，列出其他残基。无化学修复 |
+| POST /v1/jobs | 202 返回任务记录。可用请求头 Idempotency-Key，1–128 位字母、数字、点、短横或下划线。记录存在时同键同参数返回原任务，参数冲突返回 409 |
+| GET /v1/jobs?limit=20 | 最近 1–100 条共享记录，按创建时间倒序 |
+| GET /v1/jobs/{id} | 含 options、progress、summary、artifacts。wait_s=0–20 等待下一次更新或超时，include_result=true 附带完整 JSON 结果 |
+| GET /v1/jobs/{id}/preview.pdb | MD 首次采样后可用，最多约每秒更新一次并发布末帧。只含溶质，首行记录累计步数。未就绪为 404 |
+| GET /v1/jobs/{id}/artifacts/{name} | 成功后按清单文件名下载，支持 HTTP Range。清单给出 bytes 和 sha256。文件随记录到期 |
+| GET /v1/jobs/{id}/tables/{table} | table 为 residues、pairs、observables 或 rmsf，须已生成相应 CSV。offset 从 0 起，limit 默认 20、最多 100。rows 内为 CSV 字符串，next_offset 为空表示结束 |
+| DELETE /v1/jobs/{id} | 取消排队或执行中的任务，终态保持不变 |
 
-状态由 `queued` 转为 `running`，再到 `succeeded` 或 `failed`。前两种状态都可转为 `cancelled`。建议 1–5 秒轮询一次。失败详情见 error。created、started、finished 为 Unix 秒。options 记录默认值在内的计算参数，engine_version 是执行时的发行版版本。input_sha256 对原始 ASCII PDB 计算，批量时先以单个 NUL 分隔拼接。客户端需要自行保存原始输入、返回 JSON 和部署环境版本。
+状态由 queued 转为 running，再到 succeeded 或 failed。前两者可转为 cancelled。created、started、finished 为 Unix 秒。engine_version 在执行时记录。input_sha256 对输入 PDB 字节计算，批量时用 NUL 分隔，续算时指父检查点。parent_id 记录直接上游。成功任务有 result.json，单结构还有 final.pdb。数值基于引擎内部坐标，PDB 舍入后重新打分会有差异。请归档输入、参数、服务版本、文件和清单。
 
-401 检查令牌，404 表示不存在或已过期，413 检查 Content-Length 和大小，422 检查参数，429 按 Retry-After 等待，503 检查引擎安装或队列进程。若提交后连接中断，自动重发可能重复计算。结构化学错误可能在 202 后由引擎报告。
+401 检查令牌，404 检查任务、文件及保留期，409 检查引用和幂等键，413 检查请求字节数和 Content-Length，422 检查输入，429 按 Retry-After 等待，503 检查引擎和调度器。化学和资源错误也可能在 202 之后以 failed 和 error 返回。
 
-## 输入与单位
+## 结构与选择
 
-必填 operation 和 pdb。传 PDB 文本，批量操作传文本数组。每个结构 1–10000 个 ATOM/HETATM，坐标单位 Å，ASCII 文本合计最多 100 万字符。请先提取单一模型并去除 MODEL/ENDMDL、选定 altLoc 后清空其标记。整个 JSON 请求最多 200 万字节，必须带 Content-Length。拒绝未知字段。完整上下限见 [类型定义](../src/molbridge/models.py) 和 OpenAPI。
+单结构传 PDB 文本或 `{"job_id":"32位小写十六进制ID"}` 引用成功任务的 final.pdb。服务校验散列并复制输入。批量传文本列表，1–16 项。每个结构 1–10000 个 ATOM/HETATM，坐标单位 Å，ASCII 合计不超过 100 万字符。整份请求带 Content-Length，最多 200 万字节。先提取单模型，去掉 MODEL/ENDMDL，选定 altLoc 并清空其标记，保证链、残基号、插入码和原子名组合唯一。
 
-OpenMM 共用 forcefield（ff14SB 或 ff19SB，默认前者）、solvent（vacuum 或 obc2，默认前者）、add_hydrogens（默认 false）、ph（加氢时默认 7）和 seed（默认 42）。Modeller.addHydrogens 会放置缺失氢并优化，已有氢的状态需自行检查。要评估原始全原子坐标，请关闭加氢。NoCutoff 按非周期全相互作用计算，大体系成本高。
+选择使用 `链:残基号[插入码]`，例如 `A:42`、`B:13A`、`:1`。检查引擎输出的标识。未知或重复选择会失败。预检无法判断侧链、价态或质子化是否合理。可疑链断点应先人工确认，分开断链并处理端基，避免引擎跨缺口建键。
 
-| 操作 | 额外输入 | 主要 result 字段 |
-|---|---|---|
-| openmm.energy | forces 默认 false | potential_kj_mol，可选 forces_kj_mol_nm 为 N×3 数组，顺序对应输出 pdb |
-| openmm.minimize | max_iterations 默认 200，tolerance_kj_mol_nm 默认 10 | initial_kj_mol、potential_kj_mol。迭代上限和力分量均方根阈值由原生最小化器处理 |
-| openmm.md | steps 必填 1–100000，temperature_k 默认 300，timestep_fs 默认 1，friction_per_ps 默认 1 | initial_kj_mol、potential_kj_mol、time_ps。使用 HBonds 约束，按温度初始化速度，不预先最小化 |
-| tmol.score | 无 | score |
-| tmol.batch_score | pdb 为有序列表 | scores 和 weighted_terms。每一项对应同序数组，分项之和为总分。任一输入失败会导致整批失败 |
-| tmol.minimize | max_iterations 默认 50 | initial_score、score，使用原生笛卡尔优化器 |
+## OpenMM
 
-除批量外均返回 pdb。OpenMM 另含 platform、atoms、parameters，TMOL 含 device、torch、function。PDB 会舍入坐标，引擎也可能补原子或改变编号，重新打分时需核对映射。能量对应写文件前的内部坐标。成功仅代表调用完成，达到最大迭代数也可能返回，不能据此认定收敛。
+共用 forcefield 为 ff14SB 或 ff19SB，solvent 为 vacuum、obc2、gbn2 或 tip3p，默认 ff14SB 真空。add_hydrogens 默认 false，启用时使用 ph（默认 7），报告 variants 和二硫键。已有氢需要人工复核。seed 默认 42，平台归约和加氢最小化可能引入差异。前三种环境为 NoCutoff，忽略晶胞。TIP3P 要求仅含溶质，使用立方盒、PME、Na⁺/Cl⁻ 中和。water 接受 padding_nm=1、cutoff_nm=0.9、salt_molar=0，盐浓度为额外盐的目标值。padding 遵循 OpenMM 的最小镜像间距语义。盒边长上限 8 nm，建系后上限 60000 原子。
 
-## MCP
+- `openmm.energy` 返回 potential_kj_mol。forces=true 返回与 final.pdb 顺序一致的 forces_kj_mol_nm，components=true 返回按系统 Force 索引和名称分组的势能。NonbondedForce 同时含多种相互作用。
+- `openmm.minimize` 的 max_iterations 默认 200，tolerance_kj_mol_nm 默认 10。返回 initial_kj_mol 和末态势能。达到迭代上限也可能返回成功。最小化和 NVT 可用 `"ca_restraint":{"k_kj_mol_nm2":500,"residues":["A:1"]}`，省略 residues 时作用于全部 Cα。势能含相对初始位置的 kΔr²/2。
+- `openmm.md` 使用 LangevinMiddle、HBonds，temperature_k=300，friction_per_ps=1，timestep_fs=1（最多 2）。minimize_iterations 默认 0，显式水必须指定正数。加压设 pressure_bar，仅允许无位置约束的显式水，使用 MonteCarloBarostat。先最小化再初始化速度。显式水应结合体系安排充分平衡。
+- `openmm.resume` 只传 parent_job_id、steps 和可选 report_interval。父任务为本服务成功的 MD 或续算。核验系统、积分器、协议、PDB 和二进制检查点，保留速度、累计步数和时间。版本、平台、硬件不兼容时可能失败。不会重新加水或赋速。中断分段没有可用的中间检查点，建议分段并及时归档。
 
-在 Agent 所在机器安装本项目的 mcp extra。配置支持 stdio 的 MCP 宿主，以下两个环境变量的值应由宿主的秘密管理功能注入或本地替换。路径换为客户端虚拟环境中的绝对路径。
+每段 1–1000 万步，仍受执行超时限制。显式 report_interval 必须整除 steps，最多 5000 帧，DCD 上限 256 MiB。省略时步距为 ceil(steps/100)，从末步向前排布，首帧步号为 first_report_step。trajectory.dcd 保持完整拓扑顺序，周期盒逐帧写入，未做重新成像。用 **final.pdb** 作为拓扑，不能用去水预览替代。observables.csv 列出步号、时间、势能、动能、温度、周期体积。至少三个 Cα 时还会对每帧全部 Cα 做 Kabsch 刚体配准，以本段起点为参考计算 RMSD，以采样帧均值计算逐位点总体 RMSF（rmsf.csv），均为 nm。多链跨周期边界需自行复核，续算会重置分析参考。system.xml、integrator.xml、state.xml、protocol.json 和 restart.chk 可供本地归档，服务不接受客户端上传的序列化对象。
 
-```json
-{
-  "mcpServers": {
-    "molbridge": {
-      "command": "/opt/client/.venv/bin/molbridge-mcp",
-      "env": {
-        "MOLBRIDGE_URL": "http://127.0.0.1:8787",
-        "MOLBRIDGE_TOKEN": "<secret>"
-      }
-    }
-  }
-}
-```
+## TMOL
 
-先调用 capabilities，再调用 submit，参数为 `{"task":{"operation":"tmol.score","pdb":"<完整 PDB 文本>"}}`。用 status 传入 job_id，成功后再设 include_result=true。cancel 同样使用 job_id。MCP 代理在本地通过 stdio 通信，连接远端走 HTTP。项目未开放远端 MCP 会话端口。大型 PDB 和力数组容易超过模型上下文，批量工作建议直接用 HTTP。向外部 AI 传递结构前请确认数据授权。
+- `tmol.score` 返回 score 与 weighted_terms。per_residue=true 以原生 block-pair 矩阵分摊贡献，保留对角项，每个非对角项在两端均分。top_pairs=1–500 会同时生成残基表及按绝对值排序的非零残基对，合并两个方向，包含相邻残基。分解最多 1024 个残基。总分不一致时拒绝返回。分解是归因约定，不能解释为结合自由能。
+- `tmol.batch_score` 将输入按原子数分组，利用 PoseStack 并行打分，scores 和 weighted_terms 按原始顺序返回。任一输入失败会导致整批失败。跨不同蛋白比较总分无直接物理意义。
+- `tmol.minimize` 笛卡尔优化，max_iterations 默认 50，movable_residues 可限制移动的残基。其余原子固定在 TMOL 建模后的坐标。
+- `tmol.relax` 调用上游 FastRelax 默认排斥项渐进方案、固定序列侧链重排和笛卡尔最小化。repeats 默认 1，iterations_per_stage 默认 30，分别最多 3 和 200。两种优化均返回 initial_score 和 score。
 
-## 科研程序
+共用 seed=42 和 optimize_hydrogens=true。分项来自 beta2016 的原生加权结果。结构读入可能构建原子或优化氢，关闭氢优化也不会阻止补建缺失原子。引擎输出应与输入核对。
 
-[Python 客户端](../examples/client.py) 的 compute 接收和 HTTP 相同的字典。将 examples 加入 Python 模块搜索路径并安装 httpx 后，PyMOL 内可按下例调用。该同步示例会阻塞界面，插件应把网络等待移出 UI 线程。
+## MCP 和交互界面
 
-```python
-from pymol import cmd
-from client import compute
+在 Agent 机器安装 `.[mcp]`，stdio 宿主启动 `molbridge-mcp` 并注入 MOLBRIDGE_URL、MOLBRIDGE_TOKEN。工具包括 capabilities、inspect_structure、submit、status、recent、read_table、cancel。用 `{"task":{"operation":"tmol.score","pdb":{"job_id":"<id>"},"per_residue":true}}` 复用已准备结构。status 默认仅返回摘要和清单，read_table 可读取局部数据。服务未开放远程 MCP 端口。向外部 AI 发送数据前确认授权。
 
-pdb = cmd.get_pdbstr("polymer.protein", state=1)
-job = compute({"operation": "openmm.minimize", "pdb": pdb, "add_hydrogens": True})
-cmd.read_pdbstr(job["result"]["pdb"], "minimized")
-```
+PyMOL 可取 `cmd.get_pdbstr("polymer.protein", state=1)` 提交。后台用 `Client.preview(job_id)` 获取快照，在界面线程使用 `cmd.read_pdbstr(pdb, "mb_preview", state=1)` 更新专用对象。完整轨迹先下载两个文件，然后执行 `cmd.load("final.pdb", "mb_run")` 和 `cmd.load_traj("trajectory.dcd", "mb_run", state=1)`。
 
-Mol* 可让同源应用后端保管令牌、校验用户和任务归属，并将末态 pdb 作为文本返回前端。前端用 `plugin.builders.data.rawData({data: pdb})` 创建数据，再以 `plugin.builders.structure.parseTrajectory(data, 'pdb')` 加载。服务未开启跨域通配。上述两个客户端是集成指引，未在 GUI 内测试。
+[浏览器示例](../examples/viewer.mjs) 通过同源代理 `/molbridge/v1/` 订阅最新预览，代理应鉴权、限制任务归属并保管服务令牌。Mol* 的 onFrame 回调可用 `plugin.builders.data.rawData({data: pdb})`、`plugin.builders.structure.parseTrajectory(data, "pdb")` 加载，替换旧对象并保留视角。用 AbortSignal 停止查看，不会取消任务。两个 GUI 均未实机验收。

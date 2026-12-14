@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "molbridge"
-version = "0.1.0"
+version = "0.2.0"
 description = "Private molecular calculation queue for HTTP and MCP clients"
 requires-python = ">=3.12"
 dependencies = ["pydantic>=2.11,<3", "httpx>=0.28,<1"]

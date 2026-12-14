@@ -142,3 +142,241 @@ def test_cancel_limit_timeout(client):
     assert client.delete(first).json()["status"] == "cancelled"
     assert wait(client, submit(client, task))["error"] == "Execution timeout"
     assert client.get(first).json()["status"] == "cancelled"
+
+
+CRN = Path("tests/data/1CRN.pdb").read_text()
+UBQ = Path("tests/data/1UBQ.pdb").read_text()
+
+
+def test_inspection_and_protocol_limits(client):
+    inspected = client.post("/v1/inspect", json={"pdb": CRN}).json()
+    assert inspected["chains"] == {"A": 46} and not inspected["suspect_peptide_bonds"]
+    without_3 = "\n".join(line for line in CRN.splitlines() if int(line[22:26]) != 3)
+    assert (
+        client.post("/v1/inspect", json={"pdb": without_3}).json()[
+            "suspect_peptide_bonds"
+        ][0]["from"]
+        == "A:2"
+    )
+    assert client.post("/v1/inspect", json={"pdb": CRN + CRN}).status_code == 422
+    for extra in [
+        dict(water={}),
+        dict(pressure_bar=1),
+        dict(report_interval=3),
+        dict(steps=5001, report_interval=1),
+        dict(solvent="tip3p"),
+        dict(
+            solvent="tip3p",
+            water={"padding_nm": 0.8, "cutoff_nm": 1},
+            minimize_iterations=1,
+        ),
+    ]:
+        assert (
+            client.post(
+                "/v1/jobs", json=TASK | {"operation": "openmm.md", "steps": 10} | extra
+            ).status_code
+            == 422
+        )
+    assert (
+        client.post(
+            "/v1/jobs",
+            json={
+                "operation": "openmm.resume",
+                "parent_job_id": "../unsafe",
+                "steps": 1,
+            },
+        ).status_code
+        == 422
+    )
+
+
+@pytest.mark.native
+def test_openmm_provenance_and_retry(client):
+    import hashlib
+
+    task = TASK | dict(pdb=CRN, components=True, solvent="gbn2")
+    headers = {"Idempotency-Key": "key.1"}
+    job = client.post("/v1/jobs", json=task, headers=headers).json()
+    assert client.post("/v1/jobs", json=task, headers=headers).json()["id"] == job["id"]
+    assert client.post("/v1/jobs", json=TASK, headers=headers).status_code == 409
+    url = "/v1/jobs/" + job["id"]
+    done = wait(client, url)
+    r = done["result"]
+    assert r["atoms"] == 642 and len(r["disulfides"]) == 3
+    assert sum(r["components_kj_mol"].values()) == pytest.approx(
+        r["potential_kj_mol"], abs=0.02
+    )
+    assert "pdb" not in done["summary"]
+    pdb = client.get(url + "/artifacts/final.pdb")
+    assert (
+        hashlib.sha256(pdb.content).hexdigest()
+        == done["artifacts"]["final.pdb"]["sha256"]
+    )
+    assert client.get(url + "/artifacts/missing").status_code == 404
+    ref = dict(job_id=job["id"])
+    assert client.post("/v1/inspect", json={"pdb": ref}).json()["atoms"] == 642
+    child = wait(
+        client,
+        submit(
+            client,
+            dict(
+                operation="openmm.minimize",
+                pdb=ref,
+                max_iterations=15,
+                ca_restraint=dict(residues=["A:1", "A:10"], k_kj_mol_nm2=500),
+            ),
+        ),
+    )
+    assert child["result"]["restrained_ca"] == 2 and child["parent_id"] == job["id"]
+    assert child["input_sha256"] == done["artifacts"]["final.pdb"]["sha256"]
+    assert client.get("/v1/jobs?limit=1").json()["jobs"][0]["id"] == child["id"]
+    client.headers.clear()
+    assert client.get(url + "/artifacts/final.pdb").status_code == 401
+
+
+@pytest.mark.native
+def test_tmol_real_proteins(client):
+    task = {"operation": "tmol.score", "pdb": CRN, "per_residue": True, "top_pairs": 5}
+
+    def run(**extra):
+        job = wait(client, submit(client, extra))
+        assert job["status"] == "succeeded", job["error"]
+        return job["result"]
+
+    scored = run(**task)
+    assert len(scored["pairs"]) == 5 and len(scored["residues"]) == 46
+    assert sum(x["score"] for x in scored["residues"]) == pytest.approx(
+        scored["score"], abs=0.001
+    )
+    assert sum(scored["weighted_terms"].values()) == pytest.approx(
+        scored["score"], abs=0.001
+    )
+    assert scored["score"] == pytest.approx(31.165, abs=0.1)
+    pid = app.state.queue.workers[0].process.pid
+    minimized = run(
+        operation="tmol.minimize",
+        pdb=CRN,
+        movable_residues=["A:4", "A:5"],
+        max_iterations=10,
+    )
+    assert minimized["score"] < minimized["initial_score"]
+
+    def frozen(pdb):
+        return [
+            line[:54]
+            for line in pdb.splitlines()
+            if line.startswith("ATOM") and int(line[22:26]) not in (4, 5)
+        ]
+
+    assert frozen(minimized["pdb"]) == frozen(scored["pdb"])
+    relaxed = run(operation="tmol.relax", pdb=CRN, iterations_per_stage=4)
+    assert relaxed["score"] < relaxed["initial_score"]
+    batch = run(operation="tmol.batch_score", pdb=[UBQ, PDB, CRN])
+    assert batch["scores"] == pytest.approx([194.819, 7.46, scored["score"]], abs=0.1)
+    assert app.state.queue.workers[0].process.pid == pid
+
+
+@pytest.mark.native
+def test_explicit_trajectory_and_restart(client, tmp_path):
+    import csv
+    import io
+
+    import numpy as np
+    from biotraj.dcd import DCDTrajectoryFile
+    from openmm import app as mmapp
+    from openmm import unit
+
+    task = dict(
+        operation="openmm.md",
+        pdb=CRN,
+        solvent="tip3p",
+        water=dict(salt_molar=0.15),
+        pressure_bar=1.0,
+        add_hydrogens=True,
+        minimize_iterations=50,
+        steps=50,
+        report_interval=10,
+    )
+    url = submit(client, task)
+    stages = set()
+    while True:
+        job = client.get(url, params={"wait_s": 10}).json()
+        if job["status"] not in ("running", "queued"):
+            break
+        if job["progress"]:
+            stages.add(job["progress"]["stage"])
+    assert job["status"] == "succeeded", job
+    assert "minimize" in stages
+    s = job["summary"]
+    assert s["frames"] == 5 and s["atoms"] > 7000 and s["solvent_counts"]["NA"] > 0
+    assert s["minimized_kj_mol"] < s["initial_kj_mol"]
+    assert "STEP 50" in client.get(url + "/preview.pdb").text
+    base = url + "/artifacts/"
+    trajectory = client.get(base + "trajectory.dcd")
+    piece = client.get(base + "trajectory.dcd", headers={"Range": "bytes=4-7"})
+    assert piece.status_code == 206 and piece.content == b"CORD"
+    file = tmp_path / "traj.dcd"
+    file.write_bytes(trajectory.content)
+    with DCDTrajectoryFile(str(file), "r") as reader:
+        coords, lengths, angles = reader.read()
+    assert coords.shape == (5, s["atoms"], 3)
+    assert lengths[-1] == pytest.approx(np.diag(s["box_vectors_nm"]) * 10, abs=0.001)
+    final = mmapp.PDBFile(io.StringIO(client.get(base + "final.pdb").text))
+    assert coords[-1] == pytest.approx(
+        np.asarray(final.positions.value_in_unit(unit.angstrom)), abs=0.0006
+    )
+    obs = list(csv.DictReader(io.StringIO(client.get(base + "observables.csv").text)))
+    assert [int(r["step"]) for r in obs] == [10, 20, 30, 40, 50]
+    assert float(obs[-1]["potential_kj_mol"]) == pytest.approx(
+        s["potential_kj_mol"], abs=0.1
+    )
+    assert len(client.get(base + "rmsf.csv").text.splitlines()) == 47
+    resume = dict(
+        operation="openmm.resume", parent_job_id=job["id"], steps=20, report_interval=10
+    )
+    child = wait(client, submit(client, resume))
+    assert child["status"] == "succeeded", child["error"]
+    assert child["summary"]["initial_kj_mol"] == pytest.approx(
+        s["potential_kj_mol"], abs=0.1
+    )
+    assert child["summary"]["start_step"] == 50 and child["summary"]["end_step"] == 70
+    assert child["summary"]["time_ps"] == pytest.approx(0.07)
+    (app.state.queue.root / job["id"] / "restart.chk").write_bytes(b"corrupt")
+    assert "integrity" in wait(client, submit(client, resume))["error"]
+
+
+@pytest.mark.native
+def test_parallel_cancel_and_recycle(tmp_path, monkeypatch):
+    monkeypatch.setenv("MOLBRIDGE_TOKEN", "b" * 40)
+    monkeypatch.setenv("MOLBRIDGE_DB", str(tmp_path / "jobs.db"))
+    monkeypatch.setenv("MOLBRIDGE_WORKERS", "2")
+    monkeypatch.setenv("MOLBRIDGE_RECYCLE", "1")
+    with TestClient(app) as client:
+        client.headers["Authorization"] = "Bearer " + "b" * 40
+        slow = submit(client, TASK | dict(operation="openmm.md", steps=5000000))
+        fast = submit(client, TASK)
+        assert wait(client, fast)["status"] == "succeeded"
+        assert client.get(slow).json()["status"] == "running"
+        assert client.delete(slow).json()["status"] == "cancelled"
+        assert wait(client, submit(client, TASK))["status"] == "succeeded"
+        assert client.get(slow).json()["artifacts"] == {}
+
+
+@pytest.mark.native
+def test_artifact_quota_and_automatic_stride(client):
+    task = TASK | dict(operation="openmm.md", steps=101)
+    job = wait(client, submit(client, task))
+    assert job["summary"]["frames"] == 51
+    assert job["summary"]["first_report_step"] == 1
+    assert (
+        client.get("/v1/jobs/" + job["id"] + "/artifacts/observables.csv")
+        .text.splitlines()[-1]
+        .startswith("101,")
+    )
+    size = sum(info["bytes"] for info in job["artifacts"].values())
+    assert client.get("/v1/capabilities").json()["artifact_bytes"] == size
+    app.state.queue.budget = size + 1
+    failed = wait(client, submit(client, TASK))
+    assert failed["status"] == "failed" and "quota" in failed["error"]
+    assert not failed["artifacts"]
+    assert not (app.state.queue.root / failed["id"]).exists()

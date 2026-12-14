@@ -3,6 +3,7 @@ __pycache__/
 *.egg-info/
 *.sqlite*
 *.db*
+*.artifacts/
 .env
 .pytest_cache/
 .ruff_cache/
@@ -11,3 +12,4 @@ dist/
 job.json
 task.json
 minimized.pdb
+runs/

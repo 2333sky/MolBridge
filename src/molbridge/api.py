@@ -1,17 +1,20 @@
 import asyncio
+import csv
 import os
 import secrets
 from contextlib import asynccontextmanager, suppress
+from itertools import islice
 from typing import Annotated
 
 import uvicorn
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from .models import Task, schema
-from .queue import Queue
+from .inspection import inspect_pdb
+from .models import Structure, Table, Task, schema
+from .queue import Conflict, Queue
 
 
 def positive(name, default):
@@ -34,6 +37,9 @@ async def lifespan(app):
         positive("LIMIT", 16),
         positive("TIMEOUT", 600),
         positive("RETENTION", 86400),
+        positive("WORKERS", 1),
+        positive("RECYCLE", 24),
+        positive("ARTIFACT_MIB", 4096),
     )
     app.state.queue = q
     runner = asyncio.create_task(q.run())
@@ -64,7 +70,7 @@ async def authorize(
     return request.app.state.queue
 
 
-app = FastAPI(title="MolBridge", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="MolBridge", version="0.2.0", lifespan=lifespan)
 Store = Annotated[Queue, Depends(authorize)]
 
 
@@ -112,22 +118,105 @@ async def capabilities(q: Store):
         ],
         "timeout_s": q.timeout,
         "capacity": q.limit,
+        "in_flight": q.depth(),
+        "artifact_bytes": q.stored_bytes(),
+        "artifact_budget_bytes": q.budget,
+        "workers": len(q.workers),
+        "platform": os.getenv("OPENMM_PLATFORM", "CPU"),
+        "tmol_device": os.getenv("TMOL_DEVICE", "cpu"),
+        "limits": {
+            "pdb_bytes": 1000000,
+            "atoms": 10000,
+            "trajectory_mib": 256,
+            "frames": 5000,
+        },
         "retention_s": q.retention,
     }
 
 
+@app.post("/v1/inspect")
+async def inspect(structure: Structure, q: Store):
+    try:
+        return inspect_pdb(q.resolve(structure).pdb)
+    except Conflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, "Ambiguous or invalid PDB") from exc
+
+
+@app.get("/v1/jobs/{job_id}/preview.pdb")
+async def preview(job_id: str, q: Store):
+    if q.get(job_id)["status"] not in ("running", "succeeded"):
+        raise KeyError
+    try:
+        data = (q.root / job_id / "preview.pdb").read_bytes()
+    except FileNotFoundError:
+        raise KeyError from None
+    return Response(
+        data, media_type="chemical/x-pdb", headers={"Cache-Control": "no-store"}
+    )
+
+
 @app.post("/v1/jobs", status_code=202)
-async def submit(task: Task, q: Store):
+async def submit(
+    task: Task,
+    q: Store,
+    idempotency_key: Annotated[
+        str | None, Header(pattern=r"^[A-Za-z0-9._-]{1,128}$")
+    ] = None,
+):
     if task.operation.split(".")[0] not in q.engines:
         raise HTTPException(503, "Engine not installed")
     try:
-        return q.submit(task)
+        return q.submit(task, idempotency_key)
+    except Conflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, "Referenced PDB is not a supported input") from exc
     except OverflowError:
         raise HTTPException(429, "Queue full", headers={"Retry-After": "5"})
 
 
+@app.get("/v1/jobs")
+async def recent(q: Store, limit: Annotated[int, Query(ge=1, le=100)] = 20):
+    return {"jobs": q.recent(limit)}
+
+
+@app.get("/v1/jobs/{job_id}/tables/{table}")
+async def table_page(
+    job_id: str,
+    table: Table,
+    q: Store,
+    offset: Annotated[int, Query(ge=0, le=10000)] = 0,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+):
+    with q.artifact(job_id, table + ".csv").open(newline="") as f:
+        rows = list(islice(csv.DictReader(f), offset, offset + limit + 1))
+    return {
+        "rows": rows[:limit],
+        "next_offset": offset + limit if len(rows) > limit else None,
+    }
+
+
+@app.get("/v1/jobs/{job_id}/artifacts/{name}")
+async def artifact(job_id: str, name: str, q: Store):
+    path = q.artifact(job_id, name)
+    digest = q.get(job_id)["artifacts"][name]["sha256"]
+    return FileResponse(
+        path,
+        filename=name,
+        headers={"ETag": f'"{digest}"', "Cache-Control": "private, no-store"},
+    )
+
+
 @app.get("/v1/jobs/{job_id}")
-async def status(job_id: str, q: Store, include_result: bool = False):
+async def status(
+    job_id: str,
+    q: Store,
+    include_result: bool = False,
+    wait_s: Annotated[int, Query(ge=0, le=20)] = 0,
+):
+    await q.wait(job_id, wait_s)
     return q.get(job_id, include_result)
 
 

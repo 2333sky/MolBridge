@@ -6,7 +6,7 @@ from uuid import UUID
 import httpx
 from mcp.server.fastmcp import FastMCP
 
-from .models import Task
+from .models import Structure, Table, Task
 
 server = FastMCP("MolBridge")
 
@@ -31,16 +31,31 @@ async def capabilities() -> dict[str, object]:
 
 
 @server.tool()
-async def submit(task: Task) -> dict[str, object]:
-    """Queue one computation with inline PDB text. Returns a job id. Check capabilities first."""
-    return await request("POST", "jobs", json=task.model_dump())
+async def inspect_structure(structure: Structure) -> dict[str, object]:
+    """Check PDB chain counts, missing backbone atoms and suspect peptide bonds without edits."""
+    return await request("POST", "inspect", json=structure.model_dump())
 
 
 @server.tool()
-async def status(job_id: UUID, include_result: bool = False) -> dict[str, object]:
-    """Poll a job. Request the potentially large PDB and scores only after success."""
+async def submit(task: Task, idempotency_key: str | None = None) -> dict[str, object]:
+    """Queue inline PDB, reuse a final PDB via pdb={job_id: ...}, or resume MD by parent_job_id."""
     return await request(
-        "GET", "jobs/" + job_id.hex, params={"include_result": include_result}
+        "POST",
+        "jobs",
+        json=task.model_dump(),
+        headers={"Idempotency-Key": idempotency_key} if idempotency_key else {},
+    )
+
+
+@server.tool()
+async def status(
+    job_id: UUID, include_result: bool = False, wait_s: int = 0
+) -> dict[str, object]:
+    """Wait up to 20 seconds for change. Default returns summary and artifact hashes without large arrays."""
+    return await request(
+        "GET",
+        "jobs/" + job_id.hex,
+        params={"include_result": include_result, "wait_s": wait_s},
     )
 
 
@@ -48,6 +63,24 @@ async def status(job_id: UUID, include_result: bool = False) -> dict[str, object
 async def cancel(job_id: UUID) -> dict[str, object]:
     """Cancel a queued or running calculation. Terminal results are retained."""
     return await request("DELETE", "jobs/" + job_id.hex)
+
+
+@server.tool()
+async def read_table(
+    job_id: UUID, table: Table, offset: int = 0, limit: int = 20
+) -> dict[str, object]:
+    """Read up to 100 rows as CSV field strings. Use next_offset to continue. See status for available CSV files."""
+    return await request(
+        "GET",
+        f"jobs/{job_id.hex}/tables/{table}",
+        params={"offset": offset, "limit": limit},
+    )
+
+
+@server.tool()
+async def recent(limit: int = 20) -> dict[str, object]:
+    """Recover job IDs from the shared queue, newest first (1–100)."""
+    return await request("GET", "jobs", params={"limit": limit})
 
 
 def main():

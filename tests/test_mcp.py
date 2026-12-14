@@ -23,6 +23,9 @@ async def exercise(env):
             "submit",
             "status",
             "cancel",
+            "recent",
+            "read_table",
+            "inspect_structure",
         }
 
         async def call(name, **args):
@@ -45,6 +48,18 @@ async def exercise(env):
                 break
             await asyncio.sleep(0.1)
         assert job["result"]["atoms"] == 24, job
+        md = await call(
+            "submit",
+            task={"operation": "openmm.md", "pdb": {"job_id": job["id"]}, "steps": 5},
+        )
+        while md["status"] in ("running", "queued"):
+            md = await call("status", job_id=md["id"], wait_s=5)
+        page = await call("read_table", job_id=md["id"], table="observables", limit=2)
+        assert page["next_offset"] == 2 and page["rows"][1]["step"] == "2"
+        assert (await call("recent", limit=1))["jobs"][0]["id"] == md["id"]
+        assert (
+            await call("inspect_structure", structure={"pdb": {"job_id": job["id"]}})
+        )["atoms"] == 24
 
 
 @pytest.mark.native

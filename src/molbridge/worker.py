@@ -1,22 +1,89 @@
-"""One process per job. Keep native logs separate from the JSON result."""
+"""Persistent isolated worker. One JSON command at a time, no user paths."""
 
+import gc
+import hashlib
 import json
+import os
 import sys
+import time
 from pathlib import Path
 
 from .engines import ENGINES
-from .models import schema
+from .models import Resume, schema
+
+
+def describe(path):
+    with path.open("rb") as f:
+        return {
+            "bytes": path.stat().st_size,
+            "sha256": hashlib.file_digest(f, "sha256").hexdigest(),
+        }
+
+
+def run(command, send):
+    out = Path(command["out"])
+    job = schema.validate_json(command["payload"])
+    parent = None
+    if isinstance(job, Resume):
+        parent = out.parent / job.parent_job_id
+        for name in (
+            "system.xml",
+            "integrator.xml",
+            "protocol.json",
+            "final.pdb",
+            "restart.chk",
+        ):
+            if describe(parent / name) != command["manifest"][name]:
+                raise ValueError("Checkpoint integrity failure: " + name)
+    last = 0
+
+    def progress(stage, completed=None, total=None):
+        nonlocal last
+        now = time.monotonic()
+        if completed and completed != total and now - last < 0.25:
+            return
+        last = now
+        send({"progress": {"stage": stage, "completed": completed, "total": total}})
+
+    engine = job.operation.split(".")[0]
+    result = ENGINES[engine](job, out, progress, parent)
+    if "pdb" in result:
+        (out / "final.pdb").write_text(result["pdb"])
+    (out / "result.json").write_text(json.dumps(result, allow_nan=False))
+    summary = {
+        k: v
+        for k, v in result.items()
+        if k
+        not in {
+            "pdb",
+            "forces_kj_mol_nm",
+            "residues",
+            "pairs",
+            "variants",
+            "disulfides",
+        }
+    }
+    return {
+        "summary": summary,
+        "artifacts": {p.name: describe(p) for p in out.iterdir()},
+    }
 
 
 def main():
-    job = schema.validate_json(sys.stdin.buffer.read())
-    engine = job.operation.split(".")[0]
-    try:
-        result = ENGINES[engine](job)
-        data = json.dumps({"result": result}, allow_nan=False)
-    except Exception as exc:
-        data = json.dumps({"error": f"{type(exc).__name__}: {exc}"[:600]})
-    Path(sys.argv[1]).write_text(data)
+    # Native code can write to stdout even when sys.stdout is redirected.
+    channel = os.fdopen(os.dup(1), "w")
+    os.dup2(2, 1)
+
+    def send(event):
+        print(json.dumps(event, allow_nan=False), file=channel, flush=True)
+
+    for line in sys.stdin.buffer:
+        try:
+            send(run(json.loads(line), send))
+            gc.collect()
+        except Exception as exc:
+            send({"error": f"{type(exc).__name__}: {exc}"[:600]})
+            return
 
 
 if __name__ == "__main__":

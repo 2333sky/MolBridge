@@ -8,7 +8,7 @@
 
 核心引擎按已安装 wheel 读源码并运行。外围项目核对仓库说明和许可证，另抽查 QCEngine 与 QCFractal 实现。成熟度判断依据为发布方式、可见测试、文档、已有客户端和职责范围，未对第三方服务做负载测试或安全审计。下列 GitHub 链接可继续查阅当前上游，默认分支可能变化。
 
-## 引擎边界
+## 0.1 基线调查和引擎边界
 
 ### TMOL 1.1.0
 
@@ -45,9 +45,35 @@
 
 许可证列指所查仓库代码。此项目通过依赖直接使用 OpenMM、TMOL 和 [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) 等，未复制上述对比项目的代码。没有代仓库所有者指定 MolBridge 自身的开源许可证。
 
-## 架构取舍与路线
+## 0.2 复审与决定
 
-1. 复用两套引擎的 Python API，选择 FastAPI/Pydantic 做 HTTP、校验与 OpenAPI。MCP 官方 SDK 在客户端通过 stdio 提供四个工具。仅维护一个版本化计算入口，HTTP 也可服务非 Python 应用。MCP 客户端与服务端宜用同一版模型。
-2. 单进程控制队列，SQLite 持久化，单次启动一个本地工作子进程。与直接在 Web 线程内计算相比，原生崩溃、超时和强制取消可局限在任务内。代价为重复导入和初始化。单机小组无需配置外部消息代理。高并发和低延迟交互场景需重新测量。
-3. 下一步收集实际体系的等待时间、冷启动占比、内存和失败类型。若初始化占主要成本，先评估每设备常驻进程和有界拓扑缓存，验证取消后可回收 GPU。若瓶颈是结构交换，优先增加 mmCIF、原子映射和独立文件存储。
-4. 长模拟应先支持可验证的检查点、轨迹、版本化参数和存储配额。跨用户部署需实现身份与结果归属、审计和资源隔离。跨机规模再比较已有调度器与 QCFractal 的接入成本。PyMOL 和 Mol* 插件以稳定的 HTTP 合同为基础独立演进。
+复审以 3d7884b 为基线。逐一运行原来的 11 个测试，阅读安装包的模型构建、打分、优化、溶剂化、报告器和重启实现，并用两个晶体结构检验关键假设。上文保留首版选择的历史背景。以下为本轮取舍，实际可用合同以 [API](api.md) 为准。
+
+### 直接对照
+
+| 项目与抽查材料 | 观察 | 采用与限制 |
+|---|---|---|
+| Demotic [说明](https://github.com/Hazqeel09/demotic/blob/34ed2dba9d394a8eab28549d13a3b0e2aa937e1d/README.md) 和 [benchmark](https://github.com/Hazqeel09/demotic/blob/34ed2dba9d394a8eab28549d13a3b0e2aa937e1d/benchmarks/benchmark_demotic.py) | 区分方法来源、评分、选择和结构操作，脚本用 1UBQ 比较单结构及批量评分，另有形式验证相关声明 | 借鉴真实结构基准和方法标识。代码采用 Modified MIT，未引入其实现。数学性质、数值实现、力场有效性和实验预测需要不同证据，未据其宣传认定物理准确性 |
+| MDClaw [生产流程](https://github.com/matsunagalab/mdclaw/blob/6955ae88bf0917c5a1c087a2bc33f5269dae0755/skills/md-production/SKILL.md) 和 [工具注册测试](https://github.com/matsunagalab/mdclaw/blob/6955ae88bf0917c5a1c087a2bc33f5269dae0755/tests/test_registry.py) | Agent 技能和 CLI 分开，生产节点继承平衡节点条件，支持结果图、显示和外部调度 | 采用父任务 ID、继承协议、独立产物和可恢复查询。服务不会自行宣称平衡。保留一个本地队列，未内置 AmberTools、Slurm 管理或整个研究项目图 |
+| NovoMCP [架构](https://github.com/NovoMCP/novomcp/blob/2fb2fe5cac5a1c48f469882c845f197ad5ee8dfd/README.md) 和 [spine.py](https://github.com/NovoMCP/novomcp/blob/2fb2fe5cac5a1c48f469882c845f197ad5ee8dfd/orchestrator/src/novomcp/mcp/spine.py) | 入口共享执行层，AuthGate、UsageMeter 和 AuditSink 分离。README 与源码的路径和计量接口名称有出入，以源码为准 | 共享 Pydantic 合同和 HTTP 作业生命周期，MCP 不另外调度。保留请求指纹和结果来源。未引入计费和商业授权受限的编排核心 |
+| [tmol-mutscan](https://github.com/pablo-arantes/tmol-mutscan) 与上文的 NanoVer、QCFractal | 批量张量、实时运动会话、持久分布式记录分别有不同的吞吐和状态要求 | 采用小批次和低频最新帧。逐步实时施力、长期归档和跨机调度要用独立协议，不能把短任务队列当作实时控制环 |
+
+同类项目仅核查公开材料和注明的源码，未执行它们的基准、许可证审计或部署评估。上述功能独立实现。未把不同项目、设备和负载下的速度数字并列排名。
+
+### 两个引擎的能力边界
+
+- **TMOL 输入和化学**。高层 AtomArray、PoseStack、PDBInfo、参数库和上下文可复用，支持多种格式、非标准组分与金属处理。需要区分读取、建模、重建缺失原子和具有参数支持。此版先保留标准蛋白输入的链和残基标识，加入主链检查与残基数守卫。异构配体和核酸仍需独立数据集、键级、电荷与参数来源验收。
+- **TMOL 评分和优化**。检查了 [ScoreFunction](https://github.com/RosettaCommons/tmol/blob/38ed9ebe86e9d275d945600170d0dc6181a1935a/tmol/score/_score_function.py)、安装包的 run_cart_min、run_kin_min、PackerTask、pack_rotamers 和 fast_relax。逐项矩阵在 1CRN 上存在超过 5 个分数单位的方向差，不能只读上三角。使用完整矩阵核对总和，逐位点分摊。Cartesian 的原子掩码直接表达局部固定，扭转空间则需要 FoldForest、跳跃和下游联动语义。普通 PackerTask 的默认采样器仅为 FallbackSampler，实测单纯 restrict_to_repacking 会原样返回。选用 FastRelax 自带采样和渐进权重，最终重建评分模块。未开放可变外部权重、任意约束代码、序列设计和任意自动求导图。跨请求缓存渲染图需要证明拓扑与化学状态一致。
+- **OpenMM 应用层**。PDB/PDBx、Amber、CHARMM、GROMACS、Modeller、ForceField 与 openmmforcefields 可以处理不同的拓扑和参数来源。当前固定 Amber 蛋白模板和明确水模型，用原生加氢、离子、PME 与 HBonds 组合。不同模型的能量零点和环境不同。输入晶胞可能来自晶格，计算前清除。双层建系、自定义外部模板和 PDBFixer 缺失环建模都会改变科学假设，需要单独追踪。
+- **OpenMM 核心层**。System、Force、Integrator、Context、State 和 Platform 分工明确。Force groups 用于诊断，可包含多个物理项。支持 LangevinMiddle、可选 Monte Carlo 控压和受限的固定公式 CustomExternalForce。更高阶能力包括多时间步、极化、可变参数、偏置与增强采样、Torch 插件和多平台调度。开放这些功能前需要相应参数验证、估计量与收敛检验。参见 [应用指南](https://docs.openmm.org/latest/userguide/application/02_running_sims.html)、[高级模拟](https://docs.openmm.org/latest/userguide/application/04_advanced_sim_examples.html) 和 [平台属性](https://docs.openmm.org/latest/userguide/library/04_platform_specifics.html)。
+- **轨迹和续算**。PDB 丢失速度和内部随机状态。XML State 有利于交换，二进制 [Checkpoint](https://docs.openmm.org/latest/api-python/generated/openmm.app.simulation.Simulation.html) 对硬件和版本敏感。采用分段检查点、拓扑、协议、DCD 和独立日志。流式累积对齐后的 Cα 方差，避免把所有帧堆到内存。更复杂的成像和多段分析可由 MDTraj 或 MDAnalysis 读取完整轨迹后完成。
+
+### 服务审查
+
+| 基线问题 | 改动与代价 |
+|---|---|
+| 每次新进程重复导入，单队列阻塞后续短作业 | 保留单控制进程和 SQLite 条件更新，提供多个可重用子进程。一次 1CRN 直接探查中首次评分 12.94 秒，再次约 0.19 秒，受缓存和机器负载影响。失败时回收，定期轮换，代价是空闲内存和显存占用 |
+| 混合长度批量全部填充至最长 | 按原子数分组，最大尺寸比取 2，组内填充原子目标上限 32000。经验阈值可按硬件基准调整，不能保证不会耗尽显存 |
+| 内联结果迫使 Agent 反复传坐标，重发重复计算 | 兼容 v1，加入引用、幂等键、长轮询、分页表和文件清单。只公布受控文件，独立预览降低可视化传输量。完整 JSON 保留旧行为，大数组优先流式下载 |
+| 旧版只保留末帧，无可核对的轨迹和重启状态 | 成功分段独立保存，父记录在子任务活动时保留。损坏拒绝重启。清单发布有预算，实际磁盘仍需操作系统配额 |
+| 令牌等价于整个组权限 | 新增 recent 后共享令牌可以枚举近期任务。仅限互信域。未实现多租户身份、对象授权、不可抵赖审计或恶意原生代码隔离 |
