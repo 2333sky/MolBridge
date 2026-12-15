@@ -7,7 +7,7 @@ import httpx
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
-from .models import Geometry, Structure, Table, Task
+from .models import Geometry, ModelingInput, Table, Task
 
 
 def create_server(app=None):
@@ -50,15 +50,15 @@ def create_server(app=None):
         return await request("GET", "capabilities")
 
     @server.tool()
-    async def inspect_structure(structure: Structure) -> dict[str, object]:
-        """Check PDB chain counts, missing backbone atoms and suspect peptide bonds without edits."""
+    async def inspect_structure(structure: ModelingInput) -> dict[str, object]:
+        """Check PDB or mmCIF chain counts, missing backbone atoms and suspect peptide bonds without edits."""
         return await request("POST", "inspect", json=structure.model_dump())
 
     @server.tool()
     async def submit(
         task: Task, idempotency_key: str | None = None
     ) -> dict[str, object]:
-        """Queue inline PDB, reuse a final PDB via pdb={job_id: ...}, or use parent_job_id for MD resume and zero-based openmm.frame snapshots."""
+        """Queue inline PDB or TMOL mmCIF (format=cif), reuse a final PDB via pdb={job_id: ...}, or use parent_job_id for MD resume and zero-based openmm.frame snapshots."""
         return await request(
             "POST",
             "jobs",

@@ -5,7 +5,15 @@ import math
 from collections import Counter
 
 
-def atoms(text):
+def atoms(text, fmt="pdb"):
+    if fmt == "cif":
+        from .cif import read_cif
+
+        return {
+            f"{label}:{atom}": (r["name"], xyz)
+            for label, r in read_cif(text)[0].items()
+            for atom, xyz in r["atoms"].items()
+        }
     result = {}
     for line in text.splitlines():
         if line[:6].strip() not in ("ATOM", "HETATM"):
@@ -92,9 +100,9 @@ def geometry(query):
     return result
 
 
-def write_changes(before, after, out):
+def write_changes(before, after, out, fmt="pdb", output=None):
     """Compare serialized structures directly, without alignment or serial-number assumptions."""
-    original, current = atoms(before), atoms(after)
+    original, current = atoms(before, fmt), atoms(after, output or fmt)
     counts = Counter()
     largest = 0.0
     with (out / "changes.csv").open("w", newline="") as stream:

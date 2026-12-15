@@ -14,9 +14,7 @@ MolBridge 将 [TMOL](https://github.com/RosettaCommons/tmol) 和 [OpenMM](https:
 
 [启动与使用指南](docs/studio.md) · [实测记录](docs/studio.md#验证和复现)
 
-浏览器工作台通过 Mol* 三维拾取和序列联动选择原子、残基、链与空间邻域。连接 Core 后可以连续编辑、评分、撤销重做和叠合对比。前端在 `studio/` 中独立维护。
-
-![MolBridge Studio 实测截图](docs/studio.png)
+默认界面沿用原生 Mol*。打开 PDB 或 mmCIF 文本后，通过右侧 TMOL Modeling 运行全局任务，或右键单击残基选择局部操作。原有 OpenMM 工作台可从 `/studio/?legacy` 进入。
 
 完成下方 Core 安装后，在根目录用 Node 24 执行 `npm --prefix studio ci` 和 `npm --prefix studio run build`。启动服务前设置 `export MOLBRIDGE_STUDIO_DIR="$PWD/studio/dist"`，打开 [Studio](http://127.0.0.1:8787/studio/)。不设置该变量即可独立运行 Core。
 
@@ -145,7 +143,7 @@ TMOL 和 OpenMM 使用不同的能量模型。TMOL 分数不能换算为 OpenMM 
 
 已验证原生打分及有限差分梯度、残基突变、固定区域优化、显式溶剂短程 MD 及续算、DNA 建系、预参数化蛋白质-配体体系，以及无界面 PyMOL、Mol* 解析器和本机 MCP 集成。
 
-- 当前接受单模型 PDB，尚不支持 mmCIF 和任意配体自动参数化。
+- 单结构 TMOL 支持单模型 PDB 和文本 mmCIF。OpenMM 和批量评分沿用 PDB。未提供任意配体自动参数化。
 - 非标准化学体系、金属配位和共价配体需针对具体方法验证；血红素测试验证了组分提取，而非金属中心的计算准确性。
 - 预参数化 Amber 非周期复合物要求管理员提供审核过、与输入原子和化学键匹配的拓扑。
 - 短轨迹只用于验证计算流程，不能证明平衡、采样充分性或实验预测准确性。

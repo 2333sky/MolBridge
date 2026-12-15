@@ -17,6 +17,8 @@ export type Job = {
   artifacts: Record<string, { sha256: string; bytes: number }>;
   summary: {
     initial_score?: number;
+    device?: string;
+    changes?: unknown;
     score?: number;
     initial_kj_mol?: number;
     potential_kj_mol?: number;
@@ -86,29 +88,50 @@ export class Core {
       throw Error("产物 SHA-256 校验失败");
     return bytes;
   }
-  async run(current: Revision, task: Task, update: (job: Job) => void) {
+  async execute(
+    input: { pdb: unknown; format?: string },
+    task: Task,
+    update: (job: Job) => void,
+  ) {
     if (!crypto.subtle) throw Error("请通过 HTTPS 或 localhost 使用计算功能");
-    const pdb = current.source ? { job_id: current.source } : current.model.pdb;
-    const audit = await (await this.request("inspect", "POST", { pdb })).json();
+    const audit = await (await this.request("inspect", "POST", input)).json();
     if (
       task.operation.startsWith("tmol.") &&
       (audit.suspect_peptide_bonds.length ||
         Object.keys(audit.missing_backbone).length)
     )
       throw Error("预检发现主链缺失或肽键距离异常，请先检查链边界和断点");
+    const key = crypto.randomUUID();
+    const retry = async (request: () => Promise<Response>) => {
+      try {
+        return await request();
+      } catch (error) {
+        if (!(error instanceof TypeError)) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        return request();
+      }
+    };
     let job: Job = await (
-      await this.request("jobs", "POST", { ...task, pdb }, crypto.randomUUID())
+      await retry(() =>
+        this.request("jobs", "POST", { ...task, ...input }, key),
+      )
     ).json();
     if (!/^[a-f0-9]{32}$/.test(job.id)) throw Error("任务 ID 无效");
     const path = "jobs/" + job.id;
     while (["queued", "running"].includes(job.status)) {
       update(job);
-      job = await (await this.request(path + "?wait_s=2")).json();
+      job = await (await retry(() => this.request(path + "?wait_s=2"))).json();
     }
     if (job.status !== "succeeded")
       throw Error(
         job.error || (job.status === "cancelled" ? "计算已取消" : "计算失败"),
       );
+    return job;
+  }
+  async run(current: Revision, task: Task, update: (job: Job) => void) {
+    const pdb = current.source ? { job_id: current.source } : current.model.pdb;
+    const job = await this.execute({ pdb }, task, update);
+    const path = "jobs/" + job.id;
     const readOnly = ["tmol.score", "openmm.energy"].includes(job.operation);
     // A score may add hydrogens or rebuild residues. Preserve the exact submitted
     // coordinates (and parent reference) for subsequent edits.

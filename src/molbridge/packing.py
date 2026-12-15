@@ -71,7 +71,10 @@ def pack(job, pose, function, labels, progress):
         if block.name.split(":")[0] == "CYD":
             raise ValueError("Cannot substitute a disulfide-linked cysteine")
         targets[i] = change.identity
-    selected = mask_for(pose, select(labels, job.repack or []) + list(targets))
+    selected = mask_for(
+        pose,
+        select(labels, None if job.repack_all else job.repack or []) + list(targets),
+    )
     if job.shell_angstrom:
         selected = expand_shell(pose, selected, job.shell_angstrom)
     for i in range(len(labels)):
@@ -82,6 +85,8 @@ def pack(job, pose, function, labels, progress):
                 )
             selected[0, i] = False
     indices = torch.where(selected[0])[0].tolist()
+    if not indices:
+        raise ValueError("No packable residues")
     progress("pack")
     task = tmol.PackerTask(pose, tmol.PackerPalette())
     task.disable_packing_by_block_mask(~selected)

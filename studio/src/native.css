@@ -1,0 +1,138 @@
+#root {
+  position: absolute;
+  inset: 0;
+}
+.tm {
+  font:
+    13px/1.5 system-ui,
+    sans-serif;
+  color: #263c44;
+  background: #f6f8f9;
+  padding: 10px;
+  overflow-wrap: anywhere;
+  --ink: #145f64;
+  --paper: white;
+  --edge: #cbdadd;
+}
+.tm * {
+  box-sizing: border-box;
+}
+.tm summary {
+  cursor: pointer;
+  color: var(--ink);
+  font-weight: 650;
+  padding: 7px 0;
+}
+.tm label,
+.tm form {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  justify-content: space-between;
+}
+.tm form {
+  flex-wrap: wrap;
+  padding: 7px 0;
+}
+.tm label,
+.tm details,
+.tm small,
+.tm > details > select,
+.tm .run {
+  width: 100%;
+}
+.tm button,
+.tm input,
+.tm select {
+  background: var(--paper);
+  color: inherit;
+  border: 1px solid var(--edge);
+  padding: 6px;
+  border-radius: 5px;
+  font: inherit;
+  max-width: 100%;
+  margin: 2px 0;
+}
+.tm input {
+  width: 58%;
+  min-width: 0;
+}
+.tm button {
+  cursor: pointer;
+}
+.tm button:hover,
+.tm button:focus-visible,
+.tm .run {
+  background: var(--ink);
+  color: var(--paper);
+}
+.tm button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.tm [role="alert"] {
+  color: #bc4529;
+}
+.tm small {
+  display: block;
+  margin: 6px 0;
+  font-size: 12px;
+}
+.tm.popup {
+  display: flex;
+  position: fixed;
+  z-index: 2147483647;
+  background: none;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 0;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow: auto;
+  filter: drop-shadow(0 4px 12px #001a2433);
+}
+.tm.popup form {
+  flex: 0 0 230px;
+  background: var(--paper);
+  border: 1px solid var(--edge);
+  padding: 14px;
+  border-radius: 12px;
+}
+.wheel {
+  flex: 0 0 240px;
+  height: 240px;
+  position: relative;
+}
+.tm .wheel button {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  margin: 0;
+  clip-path: polygon(1% 0, 99% 0, 50% 49%);
+  padding: 0;
+}
+.wheel span {
+  position: absolute;
+  top: 13px;
+  left: 80px;
+  width: 80px;
+  display: grid;
+  justify-items: center;
+  font-size: 12px;
+}
+.tm .wheel .center {
+  inset: 68px;
+  clip-path: none;
+  background: var(--ink);
+  color: var(--paper);
+  font-weight: bold;
+}
+@media (prefers-color-scheme: dark) {
+  .tm {
+    background: #1a262b;
+    color: #e0efef;
+    --paper: #25353c;
+    --ink: #8cdad3;
+    --edge: #51666b;
+  }
+}

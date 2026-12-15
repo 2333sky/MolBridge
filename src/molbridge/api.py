@@ -17,7 +17,7 @@ from starlette.staticfiles import StaticFiles
 
 from .geometry import geometry
 from .inspection import inspect_pdb
-from .models import Geometry, Structure, Table, Task, schema
+from .models import Geometry, ModelingInput, Table, Task, schema
 from .queue import Conflict, Queue
 
 
@@ -110,13 +110,14 @@ Store = Annotated[Queue, Depends(authorize)]
 async def limit_body(request: Request, call_next):
     if request.method == "POST" and request.url.path != "/mcp":
         size = request.headers.get("content-length", "")
+        limit = positive("REQUEST_BYTES", 2000000)
         if (
             not size.isdigit()
             or len(size) > 9
-            or int(size) > 2_000_000
+            or int(size) > limit
             or "transfer-encoding" in request.headers
         ):
-            return JSONResponse({"detail": "Require Content-Length <= 2000000"}, 413)
+            return JSONResponse({"detail": f"Require Content-Length <= {limit}"}, 413)
     return await call_next(request)
 
 
@@ -161,6 +162,8 @@ async def capabilities(q: Store):
         "tmol_device": os.getenv("TMOL_DEVICE", "cpu"),
         "limits": {
             "pdb_bytes": 1000000,
+            "tmol_cif_bytes": 5242880,
+            "request_bytes": positive("REQUEST_BYTES", 2000000),
             "atoms": 10000,
             "trajectory_mib": 256,
             "frames": 5000,
@@ -180,13 +183,20 @@ async def measure(query: Geometry, q: Store):
 
 
 @app.post("/v1/inspect")
-async def inspect(structure: Structure, q: Store):
+async def inspect(structure: ModelingInput, q: Store):
     try:
-        return inspect_pdb(q.resolve(structure).pdb)
+        text = q.resolve(structure).pdb
+        if structure.format == "cif":
+            from .cif import read_cif
+            from .inspection import inspect_records
+
+            residues, mapping = read_cif(text)
+            return inspect_records(residues) | {"mapping": mapping}
+        return inspect_pdb(text)
     except Conflict as exc:
         raise HTTPException(409, str(exc)) from exc
     except ValueError as exc:
-        raise HTTPException(422, "Ambiguous or invalid PDB") from exc
+        raise HTTPException(422, "Ambiguous or invalid structure") from exc
 
 
 @app.get("/v1/jobs/{job_id}/preview.pdb")
