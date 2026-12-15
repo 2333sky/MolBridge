@@ -6,7 +6,9 @@
 
 MolBridge 将 [TMOL](https://github.com/RosettaCommons/tmol) 和 [OpenMM](https://github.com/openmm/openmm) 的计算能力封装为远程服务。在 Linux 服务器安装计算引擎后，局域网内其他机器可以通过 Python、PyMOL、Mol* 或 MCP 客户端调用，无需在客户端安装 TMOL、OpenMM 或 CUDA。
 
-**当前版本：v0.3.0，早期科研软件。** 已完成真实 CPU 计算及本机 HTTP/MCP 集成验证；支持配置 CUDA，但尚未完成 GPU 实机验收。
+**当前版本：v0.4.0，早期科研软件。** 已完成真实 CPU 计算及本机 HTTP/MCP 集成验证；支持配置 CUDA，但尚未完成 GPU 实机验收。
+
+0.4.0 新增 [CPU 容器部署](docs/deploy.md#compose)、MD 被动测量、溶质选帧、可选最小化轨迹和 TMOL 组间评分。详见[版本说明](docs/v0.4.md)。
 
 ## 核心能力
 
@@ -41,6 +43,7 @@ flowchart TD
 | `openmm.minimize` | 全局或选区最小化、位置及几何约束势 |
 | `openmm.md` | Langevin MD、真空/隐式溶剂或 TIP3P/PME、可选控压、轨迹及观测量 |
 | `openmm.resume` | 从已完成的 MD 分段检查点续算 |
+| `openmm.frame` | 按从零开始的帧号提取无盒溶质 PDB |
 
 还支持结构预检、几何测量、历史任务引用、SDK 编辑器的撤销与重做，以及计算产物散列校验。参数及资源限制见 [API 文档](docs/api.md)，选择与约束的科学含义见 [编辑指南](docs/editing.md)。
 
@@ -130,7 +133,7 @@ PyMOL 与 Mol* 目前提供的是扩展脚本及集成模块，并非完整独�
 
 ## 科学验证与适用边界
 
-仓库记录 v0.3 CPU 环境下 **28 项 Python 测试通过**。已验证原生打分及有限差分梯度、残基突变、固定区域优化、显式溶剂短程 MD 及续算、DNA 建系、预参数化蛋白质-配体体系，以及无界面 PyMOL、Mol* 解析器和本机 MCP 集成。
+已验证原生打分及有限差分梯度、残基突变、固定区域优化、显式溶剂短程 MD 及续算、DNA 建系、预参数化蛋白质-配体体系，以及无界面 PyMOL、Mol* 解析器和本机 MCP 集成。
 
 - 当前接受单模型 PDB，尚不支持 mmCIF 和任意配体自动参数化。
 - 非标准化学体系、金属配位和共价配体需针对具体方法验证；血红素测试验证了组分提取，而非金属中心的计算准确性。

@@ -1,0 +1,23 @@
+services:
+  molbridge:
+    build:
+      context: .
+      target: cpu
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      MOLBRIDGE_TOKEN: "${MOLBRIDGE_TOKEN:?Set a >=32 char random hex token}"
+      MOLBRIDGE_MCP: "1"
+      MOLBRIDGE_WORKERS: "1"
+      MOLBRIDGE_TIMEOUT: "900"
+      MOLBRIDGE_ARTIFACT_MIB: "4096"
+      OPENMM_PLATFORM: "CPU"
+      TMOL_DEVICE: "cpu"
+      OPENMM_CPU_THREADS: "2"
+      OMP_NUM_THREADS: "2"
+    volumes:
+      - molbridge_data:/data
+    restart: unless-stopped
+
+volumes:
+  molbridge_data:

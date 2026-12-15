@@ -252,6 +252,52 @@ def temperature_dof(system):
     return dof
 
 
+def minimize(sim, job, out, result):
+    """Keep native callbacks opt-in: each report transfers coordinates and gradients."""
+    import openmm as mm
+    from openmm import unit
+
+    tolerance = job.tolerance_kj_mol_nm * unit.kilojoules_per_mole / unit.nanometer
+    if not job.trace_minimization:
+        sim.minimizeEnergy(tolerance, job.max_iterations)
+        return
+
+    class Trace(mm.MinimizationReporter):
+        reports = 0
+
+        def report(self, iteration, x, grad, args):
+            values = [
+                args[key]
+                for key in (
+                    "system energy",
+                    "restraint energy",
+                    "restraint strength",
+                    "max constraint error",
+                )
+            ]
+            if not all(map(math.isfinite, values)):
+                raise ValueError("Nonfinite minimization diagnostic")
+            self.reports += 1
+            writer.writerow([self.reports, iteration, *values])
+            return False
+
+    with (out / "minimization.csv").open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(
+            [
+                "report",
+                "iteration",
+                "system_kj_mol",
+                "penalty_kj_mol",
+                "penalty_kj_mol_nm2",
+                "max_relative_constraint_error",
+            ]
+        )
+        reporter = Trace()
+        sim.minimizeEnergy(tolerance, job.max_iterations, reporter=reporter)
+        result["minimization_reports"] = reporter.reports
+
+
 def residual_forces(sim, state, tolerance):
     """Raw total forces, including biases. Frozen particles are excluded."""
     import numpy as np
@@ -543,9 +589,7 @@ def openmm_task(job, out, progress, parent):
         )
         if isinstance(job, Minimize):
             progress("minimize")
-            sim.minimizeEnergy(
-                job.tolerance_kj_mol_nm * kj / unit.nanometer, job.max_iterations
-            )
+            minimize(sim, job, out, result)
         else:
             if isinstance(job, Dynamics):
                 if job.minimize_iterations:

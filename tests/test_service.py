@@ -431,3 +431,32 @@ def test_artifact_quota_and_automatic_stride(client):
     assert failed["status"] == "failed" and "quota" in failed["error"]
     assert not failed["artifacts"]
     assert not (app.state.queue.root / failed["id"]).exists()
+
+
+@pytest.mark.native
+def test_minimization_trace(client):
+    import csv
+    import math
+
+    task = TASK | dict(operation="openmm.minimize", max_iterations=6)
+    url = submit(client, task | dict(trace_minimization=True))
+    job = wait(client, url)
+    assert job["status"] == "succeeded", job
+    rows = list(
+        csv.DictReader(
+            client.get(url + "/artifacts/minimization.csv").text.splitlines()
+        )
+    )
+    assert len(rows) == job["result"]["minimization_reports"] > 0
+    page = client.get(url + "/tables/minimization?limit=1").json()
+    assert page["rows"] == rows[:1]
+    assert page["next_offset"] == 1
+    assert [int(row["report"]) for row in rows] == list(range(1, len(rows) + 1))
+    assert all(math.isfinite(float(x)) for row in rows for x in row.values())
+    assert float(rows[-1]["system_kj_mol"]) == pytest.approx(
+        job["result"]["potential_kj_mol"], abs=0.01
+    )
+    assert all(float(row["penalty_kj_mol"]) == 0 for row in rows)
+    plain = wait(client, submit(client, task))
+    assert "minimization.csv" not in plain["artifacts"]
+    assert "minimization_reports" not in plain["result"]

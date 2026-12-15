@@ -189,7 +189,10 @@ class Queue:
             name = "trajectory.dcd" if isinstance(task, Frame) else "restart.chk"
             if name not in meta["artifacts"]:
                 raise Conflict("Expected completed MD segment")
-            if isinstance(task, Frame) and task.frame_index >= meta["summary"]["frames"]:
+            if (
+                isinstance(task, Frame)
+                and task.frame_index >= meta["summary"]["frames"]
+            ):
                 raise Conflict("Frame index exceeds trajectory length")
             digest = meta["artifacts"][name]["sha256"]
         else:

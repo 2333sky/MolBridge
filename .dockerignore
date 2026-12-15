@@ -1,0 +1,8 @@
+**
+!src/
+!src/molbridge/
+!src/molbridge/*.py
+!constraints-cpu.txt
+!pyproject.toml
+!README.md
+!LICENSE

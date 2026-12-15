@@ -20,6 +20,7 @@ Table = Literal[
     "changes",
     "biases",
     "measurements",
+    "minimization",
 ]
 JobId = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
 Seed = Annotated[int, Field(ge=1, le=2147483647)]
@@ -265,6 +266,7 @@ class Energy(OpenMM):
 
 
 class Minimize(OpenMM):
+    trace_minimization: bool = False
     operation: Literal["openmm.minimize"]
     movable_residues: Residues | None = None
     max_iterations: int = Field(default=200, ge=1, le=5000)
