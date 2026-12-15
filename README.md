@@ -153,4 +153,4 @@ The Node test requires Node 18+. See [development](docs/development.md) for opti
 - [Validation and extension guide (中文)](docs/development.md)
 - [Related projects and architecture decisions (中文)](docs/research.md)
 
-The project has not yet selected a repository-wide license. Consult the respective upstream licenses before redistribution.
+MolBridge code is released under the [MIT License](LICENSE). Dependencies retain their own licenses. See [test structures](tests/data/README.md) for PDB provenance and citation details.

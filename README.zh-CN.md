@@ -161,4 +161,4 @@ Node 测试需要 Node 18+。可选原生引擎及查看器测试、引擎扩展
 - [测试、数值验证和扩展](docs/development.md)
 - [同类项目调研与架构决策](docs/research.md)
 
-本仓库尚未选定统一许可证。重新分发前请核对各上游项目的许可证。
+MolBridge 代码采用 [MIT 许可证](LICENSE)。依赖项保留各自的许可条款。结构数据来源及引用方式见[测试结构](tests/data/README.md)。

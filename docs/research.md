@@ -43,7 +43,7 @@
 | [openmmforcefields](https://github.com/openmm/openmmforcefields) · MIT | AMBER、CHARMM、OpenFF、GAFF 等模板与参数化生态，另有外部依赖和数据授权 | 配体参数化优先复用，须先定义键级、电荷和参数来源 |
 | [openmmtools](https://github.com/choderalab/openmmtools) · MIT | 已有 REMD、SAMS 和存储工具，面向增强采样 | 长时采样先解决检查点和结果存储，再考虑接入 |
 
-许可证列指所查仓库代码。此项目通过依赖直接使用 OpenMM、TMOL 和 [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) 等，未复制上述对比项目的代码。没有代仓库所有者指定 MolBridge 自身的开源许可证。
+许可证列指所查仓库代码。此项目通过依赖直接使用 OpenMM、TMOL 和 [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) 等，未复制上述对比项目的代码。MolBridge 自身代码采用 [MIT 许可证](../LICENSE)，该许可不改变依赖项与第三方数据的条款。
 
 ## 0.2 复审与决定
 
