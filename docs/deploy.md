@@ -67,3 +67,24 @@ sudo journalctl -u molbridge -f
 双卡示例为 `MOLBRIDGE_WORKERS=2 MOLBRIDGE_CUDA_DEVICES=0,1 OPENMM_PLATFORM=CUDA TMOL_DEVICE=cuda:0`。每个子进程只看见自己的卡，使用进程内编号 0。映射会覆盖子进程的 CUDA_VISIBLE_DEVICES，已由外部调度器限制可见设备时请不要重复设置。不同型号设备上的检查点未必兼容，续算服务宜使用单卡或相同硬件。未设置映射的多进程会继承同一设备配置。
 
 结果按 `<MOLBRIDGE_DB>.artifacts/<job_id>/` 存放，目录须与数据库一起保护和备份。只有发布成功的清单文件可下载，MD 预览单独按原子替换方式更新。到期和失败清理文件，父任务在子任务等待或运行时暂缓清理。发布时检查总预算，超出则该任务失败并删除新文件。此预算不含 SQLite、日志和仍在生成中的文件，不能代替硬盘配额。升级前清空队列并停服。不要将目录共享给不可信写入者，服务会从中加载原生检查点及 XML。散列能发现意外损坏，无法防止能同时修改数据库的攻击者。
+
+## Compose
+
+Linux x86-64、Docker BuildKit、Compose v2，默认 CPU 单 worker。首次启动前在安全位置保存令牌，后续启动复用。以下命令在仓库根目录执行。
+
+```bash
+export MOLBRIDGE_TOKEN="$(openssl rand -hex 32)"
+docker compose config -q
+docker compose up --build -d --wait
+curl -fsS http://127.0.0.1:8787/health
+curl -fsS -H "Authorization: Bearer $MOLBRIDGE_TOKEN" http://127.0.0.1:8787/v1/capabilities
+docker compose logs --tail=50 molbridge
+```
+
+仅在宿主机回环地址发布。容器内用户为 UID 10001，数据库和产物共用 /data 命名卷。升级前停止写入并备份整卷，回滚时一并恢复匹配版本的卷和镜像。用 `docker compose down` 保留数据。4 GiB 配额只统计已完成产物，另为镜像、临时文件与数据库留空间。健康检查只确认调度器存活。环境变量对 Docker 管理员可见，不要公开展开后的配置。
+
+使用内部 CA 时可通过 BuildKit 临时挂载完整 PEM 信任包，构建后用本地镜像启动。不要关闭证书验证。
+
+```bash
+docker build --secret id=ca,src=/etc/ssl/certs/ca-certificates.crt -t molbridge:cpu .
+```

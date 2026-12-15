@@ -3,6 +3,7 @@ import csv
 import os
 import secrets
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from importlib.metadata import version
 from itertools import islice
 from typing import Annotated
 
@@ -80,7 +81,7 @@ async def authorize(
     return request.app.state.queue
 
 
-app = FastAPI(title="MolBridge", version="0.3.0", lifespan=lifespan)
+app = FastAPI(title="MolBridge", version=version("molbridge"), lifespan=lifespan)
 
 
 class RemoteMCP:
@@ -140,6 +141,7 @@ async def health(request: Request):
 @app.get("/v1/capabilities")
 async def capabilities(q: Store):
     return {
+        "version": app.version,
         "engines": q.engines,
         "amber_topologies": bool(os.getenv("MOLBRIDGE_AMBER_DIR")),
         "streamable_mcp": os.getenv("MOLBRIDGE_MCP") == "1",

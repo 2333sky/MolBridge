@@ -7,7 +7,7 @@ import random
 
 from .inspection import inspect_pdb
 from .models import Batch, Cartesian, Pack, Relax, Score, select
-from .packing import chi_min, gradients, mask_for, pack
+from .packing import chi_min, mask_for, pack, score_with_gradients
 
 
 def labels_for(pose):
@@ -25,16 +25,46 @@ def labels_for(pose):
     return labels
 
 
-def decompose(pose, function, labels, total, top):
+def decompose(pose, function, labels, total, top, interaction=None, per_residue=True):
     import torch
 
     n = len(labels)
     if n > 1024:
         raise ValueError("Pair decomposition limited to 1024 residues")
     with torch.no_grad():
-        matrix = function.render_block_pair_scoring_module(pose)(pose.coords)[
-            0
-        ].double()
+        module = function.render_block_pair_scoring_module(pose)
+        result = {}
+        if interaction:
+            left = select(labels, interaction.left)
+            right = select(labels, interaction.right)
+            # The score matrix is directed. Exclude self and within-group terms.
+            indices = torch.tensor(
+                [(i, j) for i in left for j in right],
+                dtype=torch.long,
+                device=pose.device,
+            )
+            indices = torch.cat((indices, indices.flip(1)))
+            terms = module.score_interactions(pose.coords, indices, sum_terms=False)[
+                :, 0
+            ].double()
+            result["interaction"] = {
+                "residue_pairs": len(left) * len(right),
+                "score": terms.sum().item(),
+                "weighted_terms": {
+                    key.name: v
+                    for key, v in zip(
+                        function.all_score_types(), terms.tolist(), strict=True
+                    )
+                },
+            }
+            if not (top or per_residue):
+                return result
+        matrix = module(pose.coords)[0].double()
+        if interaction:
+            selected = matrix[indices[:, 0], indices[:, 1]].sum().item()
+            difference = abs(selected - result["interaction"]["score"])
+            if difference > 0.005 + abs(selected) * 1e-4:
+                raise ValueError("Selected interaction disagrees with pair matrix")
         if (
             not torch.isfinite(matrix).all()
             or abs(matrix.sum().item() - total) > 0.005 + abs(total) * 1e-4
@@ -43,12 +73,10 @@ def decompose(pose, function, labels, total, top):
         # Some terms are directional. Split both directions equally across endpoints.
         pairs = matrix + matrix.T
         scores = (pairs.sum(1) / 2).tolist()
-        result = {
-            "residues": [
-                {"id": label, "type": pose.block_type(0, i).name, "score": scores[i]}
-                for i, label in enumerate(labels)
-            ]
-        }
+        result["residues"] = [
+            {"id": label, "type": pose.block_type(0, i).name, "score": scores[i]}
+            for i, label in enumerate(labels)
+        ]
         if top:
             ij = torch.triu_indices(n, n, 1, device=pairs.device)
             values = pairs[ij[0], ij[1]]
@@ -76,6 +104,7 @@ def tmol_task(job, out, progress, parent):
         torch.cuda.set_device(
             device.index if device.index is not None else torch.cuda.current_device()
         )
+        torch.cuda.reset_peak_memory_stats(device)
     random.seed(job.seed)
     torch.manual_seed(job.seed)
 
@@ -146,6 +175,10 @@ def tmol_task(job, out, progress, parent):
             key.name: values
             for key, values in zip(function.all_score_types(), zip(*rows), strict=True)
         }
+        if device.type == "cuda":
+            result["torch_peak_allocated_bytes"] = torch.cuda.max_memory_allocated(
+                device
+            )
         return result
 
     pose = load(job.pdb)
@@ -186,18 +219,33 @@ def tmol_task(job, out, progress, parent):
         if labels_for(pose) != labels:
             raise ValueError("Residue mapping changed during optimization")
     progress("score")
-    with torch.no_grad():
-        terms = function.render_whole_pose_scoring_module(pose)(
-            pose.coords, sum_terms=False
-        )[:, 0]
+    if isinstance(job, Score) and job.gradients:
+        terms, result["max_gradient_score_per_angstrom"] = score_with_gradients(
+            pose, function, labels, out
+        )
+    else:
+        with torch.no_grad():
+            terms = function.render_whole_pose_scoring_module(pose)(
+                pose.coords, sum_terms=False
+            )[:, 0]
     result["weighted_terms"] = {
         key.name: value
         for key, value in zip(function.all_score_types(), terms.tolist(), strict=True)
     }
     result["score"] = terms.sum().item()
     result["atoms"] = int(pose.real_atoms.sum())
-    if isinstance(job, Score) and (job.per_residue or job.top_pairs):
-        result.update(decompose(pose, function, labels, result["score"], job.top_pairs))
+    if isinstance(job, Score) and (job.per_residue or job.top_pairs or job.interaction):
+        result.update(
+            decompose(
+                pose,
+                function,
+                labels,
+                result["score"],
+                job.top_pairs,
+                job.interaction,
+                job.per_residue,
+            )
+        )
         for name in ("residues", "pairs"):
             rows = result.get(name)
             if rows:
@@ -207,9 +255,7 @@ def tmol_task(job, out, progress, parent):
                     writer.writerows(rows)
     if not torch.isfinite(pose.coords).all():
         raise ValueError("Invalid coordinates")
-    if isinstance(job, Score) and job.gradients:
-        result["max_gradient_score_per_angstrom"] = gradients(
-            pose, function, labels, out
-        )
+    if device.type == "cuda":
+        result["torch_peak_allocated_bytes"] = torch.cuda.max_memory_allocated(device)
     result["pdb"] = tmol.file_from_pose_stack(pose, file_format="pdb")
     return result

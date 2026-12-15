@@ -1,0 +1,21 @@
+FROM python:3.12-slim AS cpu
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
+    MOLBRIDGE_HOST=0.0.0.0 MOLBRIDGE_DB=/data/molbridge.sqlite \
+    OPENMM_PLATFORM=CPU TMOL_DEVICE=cpu OPENMM_CPU_THREADS=2 OMP_NUM_THREADS=2
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 libstdc++6 \
+    && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=secret,id=ca,target=/etc/ssl/certs/ca-certificates.crt \
+    pip install --no-cache-dir uv==0.13.9
+WORKDIR /app
+COPY pyproject.toml constraints-cpu.txt README.md LICENSE ./
+COPY src ./src
+RUN --mount=type=secret,id=ca,target=/etc/ssl/certs/ca-certificates.crt \
+    UV_SYSTEM_CERTS=true uv pip install --system --no-cache --torch-backend cpu \
+    -c constraints-cpu.txt ".[server,openmm,tmol,mcp]" \
+    && uv pip check \
+    && useradd -u 10001 -m molbridge && mkdir /data && chown molbridge /data \
+    && su -s /bin/sh molbridge -c 'python -c "import tmol, openmm, molbridge.api"'
+USER molbridge
+EXPOSE 8787
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 CMD ["python","-c","import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/health',timeout=4).close()"]
+CMD ["molbridge"]

@@ -16,7 +16,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .engines import ENGINES
-from .models import Reference, Resume
+from .models import Frame, Reference, Resume
 
 
 def available():
@@ -64,6 +64,8 @@ class Worker:
             "molbridge.worker",
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
+            # Summaries can include hundreds of requested atom labels.
+            limit=4_000_000,
             env=env,
         )
 
@@ -181,12 +183,18 @@ class Queue:
             raise OverflowError
         options = task.model_dump(exclude={"pdb", "operation"})
         parent = None
-        if isinstance(task, Resume):
+        if isinstance(task, (Resume, Frame)):
             parent = task.parent_job_id
             meta = self.get(parent)
-            if "restart.chk" not in meta["artifacts"]:
-                raise Conflict("Expected completed MD checkpoint")
-            digest = meta["artifacts"]["restart.chk"]["sha256"]
+            name = "trajectory.dcd" if isinstance(task, Frame) else "restart.chk"
+            if name not in meta["artifacts"]:
+                raise Conflict("Expected completed MD segment")
+            if (
+                isinstance(task, Frame)
+                and task.frame_index >= meta["summary"]["frames"]
+            ):
+                raise Conflict("Frame index exceeds trajectory length")
+            digest = meta["artifacts"][name]["sha256"]
         else:
             if isinstance(task.pdb, Reference):
                 parent = task.pdb.job_id
@@ -324,7 +332,7 @@ class Queue:
                         raise ValueError("Artifact quota exceeded")
                     out.mkdir(mode=0o700)
                     command = {"payload": row["payload"], "out": str(out)}
-                    if row["operation"] == "openmm.resume":
+                    if row["operation"] in ("openmm.resume", "openmm.frame"):
                         command["manifest"] = self.get(row["parent_id"])["artifacts"]
                     async with asyncio.timeout(self.timeout):
                         event = await worker.execute(command, self)

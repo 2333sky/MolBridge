@@ -73,11 +73,11 @@ def freeze_outside(system, topology, labels):
     return len(free)
 
 
-def observation_indices(topology, biases):
-    if not biases:
+def observation_indices(topology, groups):
+    if not groups:
         return []
     index = atom_index(topology)
-    return [lookup(index, b.atoms) for b in biases]
+    return [lookup(index, names) for names in groups]
 
 
 def observe(topology, state, groups):
@@ -85,14 +85,16 @@ def observe(topology, state, groups):
     from openmm import unit
 
     xyz = state.getPositions(asNumpy=True).value_in_unit(unit.angstrom)
+    # addSolvent makes a cube. Isotropic barostat updates preserve its shape.
+    box = None
+    if topology.getPeriodicBoxVectors() is not None:
+        box = np.diag(
+            state.getPeriodicBoxVectors(asNumpy=True).value_in_unit(unit.angstrom)
+        )
     values = []
     for indices in groups:
         points = xyz[indices]
-        if topology.getPeriodicBoxVectors() is not None:
-            # The supported OpenMM solvent boxes are cubic, also after isotropic barostat moves.
-            box = np.diag(
-                state.getPeriodicBoxVectors(asNumpy=True).value_in_unit(unit.angstrom)
-            )
+        if box is not None:
             increments = np.diff(points, axis=0)
             increments -= box * np.rint(increments / box)
             points = np.vstack([np.zeros(3), np.cumsum(increments, axis=0)])

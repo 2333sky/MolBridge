@@ -15,10 +15,10 @@ from .editing import edit, residue_id
 from .inspection import inspect_pdb
 from .models import (
     AmberTopology,
-    Bias,
     Dynamics,
     Edit,
     Energy,
+    Frame,
     Minimize,
     Resume,
     select,
@@ -222,7 +222,117 @@ def aligned_ca(x, ref):
     return x @ u @ vt
 
 
-def dynamics(sim, job, out, progress, result, biases):
+def geometry_writer(stream, groups):
+    writer = csv.writer(stream)
+    columns = [
+        f"{i + 1}_" + ("angstrom" if len(row) == 2 else "degree")
+        for i, row in enumerate(groups)
+    ]
+    writer.writerow(["step", *columns])
+    return writer
+
+
+def temperature_dof(system):
+    """Count massive unconstrained degrees of freedom as in StateDataReporter."""
+    import openmm as mm
+    from openmm import unit
+
+    massive = [
+        system.getParticleMass(i) > 0 * unit.dalton
+        for i in range(system.getNumParticles())
+    ]
+    dof = 3 * sum(massive)
+    for i in range(system.getNumConstraints()):
+        a, b, _ = system.getConstraintParameters(i)
+        dof -= int(massive[a] or massive[b])
+    if any(isinstance(force, mm.CMMotionRemover) for force in system.getForces()):
+        dof -= 3
+    if dof <= 0:
+        raise ValueError("No thermal degrees of freedom")
+    return dof
+
+
+def minimize(sim, job, out, result):
+    """Keep native callbacks opt-in: each report transfers coordinates and gradients."""
+    import openmm as mm
+    from openmm import unit
+
+    tolerance = job.tolerance_kj_mol_nm * unit.kilojoules_per_mole / unit.nanometer
+    if not job.trace_minimization:
+        sim.minimizeEnergy(tolerance, job.max_iterations)
+        return
+
+    class Trace(mm.MinimizationReporter):
+        reports = 0
+
+        def report(self, iteration, x, grad, args):
+            values = [
+                args[key]
+                for key in (
+                    "system energy",
+                    "restraint energy",
+                    "restraint strength",
+                    "max constraint error",
+                )
+            ]
+            if not all(map(math.isfinite, values)):
+                raise ValueError("Nonfinite minimization diagnostic")
+            self.reports += 1
+            writer.writerow([self.reports, iteration, *values])
+            return False
+
+    with (out / "minimization.csv").open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(
+            [
+                "report",
+                "iteration",
+                "system_kj_mol",
+                "penalty_kj_mol",
+                "penalty_kj_mol_nm2",
+                "max_relative_constraint_error",
+            ]
+        )
+        reporter = Trace()
+        sim.minimizeEnergy(tolerance, job.max_iterations, reporter=reporter)
+        result["minimization_reports"] = reporter.reports
+
+
+def residual_forces(sim, state, tolerance):
+    """Raw total forces, including biases. Frozen particles are excluded."""
+    import numpy as np
+    from openmm import unit
+
+    system = sim.system
+    active = [
+        i
+        for i in range(system.getNumParticles())
+        if system.getParticleMass(i) > 0 * unit.dalton
+    ]
+    if not active:
+        raise ValueError("No massive atoms in minimization selection")
+    vec = state.getForces(asNumpy=True).value_in_unit(
+        unit.kilojoules_per_mole / unit.nanometer
+    )[active]
+    if not np.isfinite(vec).all():
+        raise ValueError("Nonfinite forces after minimization")
+    norms = np.linalg.norm(vec, axis=1)
+    worst = int(norms.argmax())
+    atom = list(sim.topology.atoms())[active[worst]]
+    rms = float(np.sqrt(np.mean(vec**2)))
+    constrained = system.getNumConstraints() > 0
+    return {
+        "mobile_particles": len(active),
+        "constraints": system.getNumConstraints(),
+        "rms_component_kj_mol_nm": rms,
+        "max_norm_kj_mol_nm": float(norms[worst]),
+        "max_atom": f"{residue_id(atom.residue)}:{atom.name}",
+        "max_particle_index": atom.index,
+        "rms_within_tolerance": None if constrained else rms <= tolerance,
+    }
+
+
+def dynamics(sim, job, out, progress, result, biases, measurements):
     import numpy as np
     import openmm as mm
     from openmm import app, unit
@@ -275,6 +385,9 @@ def dynamics(sim, job, out, progress, result, biases):
         (out / "biases.csv").open("w", newline="")
         if biases
         else nullcontext() as bias_file,
+        (out / "measurements.csv").open("w", newline="")
+        if measurements
+        else nullcontext() as measure_file,
         (out / "observables.csv").open("w", newline="") as log,
     ):
         dcd = app.DCDFile(
@@ -285,16 +398,9 @@ def dynamics(sim, job, out, progress, result, biases):
             interval=interval,
         )
         if biases:
-            bias_writer = csv.writer(bias_file)
-            bias_writer.writerow(
-                [
-                    "step",
-                    *[
-                        f"{i + 1}_" + ("angstrom" if len(b) == 2 else "degree")
-                        for i, b in enumerate(biases)
-                    ],
-                ]
-            )
+            bias_writer = geometry_writer(bias_file, biases)
+        if measurements:
+            measurement_writer = geometry_writer(measure_file, measurements)
         writer = csv.writer(log)
         writer.writerow(
             [
@@ -308,11 +414,9 @@ def dynamics(sim, job, out, progress, result, biases):
             ]
         )
         samples = 0
-        dof = (
-            3 * sim.system.getNumParticles()
-            - sim.system.getNumConstraints()
-            - 3 * sum(isinstance(f, mm.CMMotionRemover) for f in sim.system.getForces())
-        )
+        dof = temperature_dof(sim.system)
+        result["thermal_dof"] = dof
+        started = time.perf_counter()
         for done in range(first, job.steps + 1, interval):
             sim.step(first if done == first else interval)
             state = ctx.getState(energy=True, positions=True)
@@ -346,12 +450,20 @@ def dynamics(sim, job, out, progress, result, biases):
             ]
             if not all(math.isfinite(v) for v in row if v is not None):
                 raise ValueError("Nonfinite dynamics observable")
-            if biases:
-                bias_writer.writerow(
-                    [sim.currentStep, *observe(sim.topology, state, biases)]
-                )
+            if biases or measurements:
+                values = observe(sim.topology, state, biases + measurements)
+                if biases:
+                    bias_writer.writerow([sim.currentStep, *values[: len(biases)]])
+                if measurements:
+                    measurement_writer.writerow(
+                        [sim.currentStep, *values[len(biases) :]]
+                    )
             writer.writerow(row)
             progress("dynamics", done, job.steps)
+    elapsed = time.perf_counter() - started
+    result["sampling_s"] = elapsed
+    dt_ps = sim.integrator.getStepSize().value_in_unit(unit.picosecond)
+    result["sampling_ns_day"] = job.steps * dt_ps * 86.4 / elapsed
     sim.saveCheckpoint(str(out / "restart.chk"))
     sim.saveState(str(out / "state.xml"))
     result.update(
@@ -376,10 +488,54 @@ def dynamics(sim, job, out, progress, result, biases):
             )
 
 
+def snapshot(job, parent):
+    """Project the selected DCD frame onto the matching unboxed solute topology."""
+    from itertools import islice
+
+    import numpy as np
+    from biotraj.dcd import DCDTrajectoryFile
+    from openmm import app, unit
+
+    from .models import check_pdb
+
+    protocol = json.loads((parent / "protocol.json").read_text())
+    topology = app.PDBFile(str(parent / "preview.pdb")).topology
+    n = protocol["solute_atoms"]
+    if n != topology.getNumAtoms() or topology.getPeriodicBoxVectors() is not None:
+        raise ValueError("Unexpected solute preview topology")
+    with (parent / "observables.csv").open(newline="") as stream:
+        record = next(islice(csv.DictReader(stream), job.frame_index, None), None)
+    if record is None:
+        raise ValueError("Missing frame metadata")
+    with DCDTrajectoryFile(str(parent / "trajectory.dcd"), "r") as trajectory:
+        trajectory.seek(job.frame_index)
+        xyz, _, _ = trajectory.read(n_frames=1)
+    if xyz.shape != (1, protocol["atoms"], 3) or not np.isfinite(xyz).all():
+        raise ValueError("Frame and protocol disagree")
+    output = io.StringIO()
+    step = int(record["step"])
+    output.write(f"REMARK 900 MOLBRIDGE STEP {step}\n")
+    app.PDBFile.writeFile(topology, xyz[0, :n] * unit.angstrom, output, keepIds=True)
+    pdb = check_pdb(output.getvalue())
+    if len(pdb) > 1_000_000:
+        raise ValueError("Solute frame exceeds PDB input limit")
+    return {
+        "pdb": pdb,
+        "frame_index": job.frame_index,
+        "step": step,
+        "time_ps": float(record["time_ps"]),
+        "atoms": n,
+        "solute_only": True,
+    }
+
+
 def openmm_task(job, out, progress, parent):
     import openmm as mm
     from openmm import app, unit
 
+    if isinstance(job, Frame):
+        progress("extract")
+        return snapshot(job, parent)
     platform = mm.Platform.getPlatformByName(os.getenv("OPENMM_PLATFORM", "CPU"))
     if precision := os.getenv("OPENMM_PRECISION"):
         if (
@@ -402,12 +558,18 @@ def openmm_task(job, out, progress, parent):
         atoms=sim.system.getNumParticles(),
     )
 
-    biases = (
-        job.biases
-        if not isinstance(job, Resume)
-        else [Bias.model_validate(b) for b in result["protocol"].get("biases", [])]
+    protocol = result.get("protocol", {})
+    bias_names = (
+        [b["atoms"] for b in protocol.get("biases", [])]
+        if isinstance(job, Resume)
+        else [b.atoms for b in job.biases]
     )
-    biases = observation_indices(sim.topology, biases)
+    measurements = observation_indices(sim.topology, protocol.get("measurements", []))
+    biases = observation_indices(sim.topology, bias_names)
+    if measurements:
+        result["initial_measurements"] = observe(
+            sim.topology, ctx.getState(positions=True), measurements
+        )
     if biases:
         result["initial_geometry"] = observe(
             sim.topology, ctx.getState(positions=True), biases
@@ -427,9 +589,7 @@ def openmm_task(job, out, progress, parent):
         )
         if isinstance(job, Minimize):
             progress("minimize")
-            sim.minimizeEnergy(
-                job.tolerance_kj_mol_nm * kj / unit.nanometer, job.max_iterations
-            )
+            minimize(sim, job, out, result)
         else:
             if isinstance(job, Dynamics):
                 if job.minimize_iterations:
@@ -441,7 +601,7 @@ def openmm_task(job, out, progress, parent):
                 ctx.setVelocitiesToTemperature(
                     job.temperature_k * unit.kelvin, job.seed
                 )
-            dynamics(sim, job, out, progress, result, biases)
+            dynamics(sim, job, out, progress, result, biases, measurements)
     elif job.components:
         result["components_kj_mol"] = {
             f"{i}.{force.getName()}": ctx.getState(energy=True, groups={i})
@@ -450,7 +610,13 @@ def openmm_task(job, out, progress, parent):
             for i, force in enumerate(sim.system.getForces())
         }
     forces = isinstance(job, Energy) and job.forces
-    state = ctx.getState(energy=True, positions=True, forces=forces)
+    state = ctx.getState(
+        energy=True, positions=True, forces=forces or isinstance(job, Minimize)
+    )
+    if isinstance(job, Minimize):
+        result["residual_forces"] = residual_forces(sim, state, job.tolerance_kj_mol_nm)
+    if measurements:
+        result["final_measurements"] = observe(sim.topology, state, measurements)
     result["potential_kj_mol"] = state.getPotentialEnergy().value_in_unit(kj)
     if biases:
         result["final_geometry"] = observe(sim.topology, state, biases)

@@ -89,3 +89,10 @@ with Client() as c:
 PyMOL 可取 `cmd.get_pdbstr("polymer.protein", state=1)` 提交。后台用 `Client.preview(job_id)` 获取快照，在界面线程使用 `cmd.read_pdbstr(pdb, "mb_preview", state=1)` 更新专用对象。完整轨迹先下载两个文件，然后执行 `cmd.load("final.pdb", "mb_run")` 和 `cmd.load_traj("trajectory.dcd", "mb_run", state=1)`。
 
 [浏览器示例](../examples/viewer.mjs) 通过同源代理 `/molbridge/v1/` 订阅最新预览，代理应鉴权、限制任务归属并保管服务令牌。Mol* 的 onFrame 回调可用 `plugin.builders.data.rawData({data: pdb})`、`plugin.builders.structure.parseTrajectory(data, "pdb")` 加载，替换旧对象并保留视角。用 AbortSignal 停止查看，不会取消任务。[编辑扩展](editing.md) 已用无界面 PyMOL 和 Mol* 解析器独立验收。
+
+## 0.4 新增接口
+
+- `openmm.minimize` 可传 `"trace_minimization":true`。下载 minimization.csv 或查询 `GET /v1/jobs/{id}/tables/minimization?offset=0&limit=20`。report 从 1 累计，iteration 是 OpenMM 原始编号。system_kj_mol 已包含用户偏置，penalty_kj_mol 是优化器为距离约束临时引入的罚能，penalty_kj_mol_nm2 是相应力常数，max_relative_constraint_error 无量纲。返回 minimization_reports。初态已满足要求时可能只有表头。详见[解读限制](v0.4.md)。
+- `openmm.md` 可用 `"measurements":[["A:1:CA","A:2:CA"]]` 被动记录距离（Å）、角度或有符号二面角（度），每组 2–4 个不同原子。续算继承同一选择，读 measurements.csv 或 measurements 表。biases 会施力，单独记录。
+- `{"operation":"openmm.frame","parent_job_id":"<32位任务ID>","frame_index":0}` 读取成功 MD 或续算段的首个采样帧。以 observables.csv 为准，返回绝对 step、time_ps 和溶质 PDB。选帧丢弃溶剂盒、速度与积分器状态，继续动力学请用 openmm.resume。
+- `tmol.score` 可传 `"interaction":{"left":["A:1"],"right":["A:2"]}`。两组内外均不得重复，最多 8192 个跨组对，体系最多 1024 个残基。返回双向加权项和总分，单位为 TMOL 评分单位。

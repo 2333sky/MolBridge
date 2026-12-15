@@ -252,6 +252,17 @@ def test_tmol_real_proteins(client):
         scored["score"], abs=0.001
     )
     assert scored["score"] == pytest.approx(31.165, abs=0.1)
+    pair = scored["pairs"][0]
+    for left, right in [(pair["i"], pair["j"]), (pair["j"], pair["i"])]:
+        detail = run(
+            operation="tmol.score",
+            pdb=CRN,
+            interaction=dict(left=[left], right=[right]),
+            per_residue=left == pair["i"],
+        )["interaction"]
+        assert detail["residue_pairs"] == 1
+        assert detail["score"] == pytest.approx(pair["score"], abs=0.001)
+        assert sum(detail["weighted_terms"].values()) == pytest.approx(detail["score"])
     pid = app.state.queue.workers[0].process.pid
     minimized = run(
         operation="tmol.minimize",
@@ -296,6 +307,10 @@ def test_explicit_trajectory_and_restart(client, tmp_path):
         minimize_iterations=50,
         steps=50,
         report_interval=10,
+        measurements=[
+            ["A:1:CA", "A:2:CA"],
+            ["A:1:N", "A:1:CA", "A:1:C", "A:2:N"],
+        ],
     )
     url = submit(client, task)
     stages = set()
@@ -331,6 +346,35 @@ def test_explicit_trajectory_and_restart(client, tmp_path):
         s["potential_kj_mol"], abs=0.1
     )
     assert len(client.get(base + "rmsf.csv").text.splitlines()) == 47
+    assert s["thermal_dof"] > 0
+    assert s["sampling_ns_day"] == pytest.approx(0.05 * 86.4 / s["sampling_s"])
+    assert "biases.csv" not in job["artifacts"]
+    reads = client.get(url + "/tables/measurements").json()["rows"]
+    cas = [a.index for a in final.topology.atoms() if a.name == "CA"]
+    assert len(reads) == 5
+    for row, frame, box in zip(reads, coords, lengths, strict=True):
+        delta = frame[cas[0]] - frame[cas[1]]
+        expected = np.linalg.norm(delta - box * np.rint(delta / box))
+        assert float(row["1_angstrom"]) == pytest.approx(expected, abs=1e-4)
+    extract = dict(operation="openmm.frame", parent_job_id=job["id"], frame_index=2)
+    frame = wait(client, submit(client, extract))
+    assert frame["status"] == "succeeded", frame["error"]
+    assert frame["input_sha256"] == job["artifacts"]["trajectory.dcd"]["sha256"]
+    assert frame["summary"]["step"] == 30
+    assert frame["summary"]["time_ps"] == pytest.approx(0.03)
+    solute = mmapp.PDBFile(io.StringIO(frame["result"]["pdb"]))
+    assert solute.topology.getNumAtoms() == s["solute_atoms"]
+    assert np.asarray(solute.positions.value_in_unit(unit.angstrom)) == pytest.approx(
+        coords[2, : s["solute_atoms"]], abs=0.0006
+    )
+    assert client.post("/v1/jobs", json=extract | {"frame_index": 5}).status_code == 409
+    measured = client.post(
+        "/v1/geometry",
+        json={"pdb": {"job_id": frame["id"]}, "measurements": task["measurements"]},
+    )
+    assert measured.json()["measurements"][0]["value"] == pytest.approx(
+        float(reads[2]["1_angstrom"]), abs=0.002
+    )
     resume = dict(
         operation="openmm.resume", parent_job_id=job["id"], steps=20, report_interval=10
     )
@@ -341,6 +385,13 @@ def test_explicit_trajectory_and_restart(client, tmp_path):
     )
     assert child["summary"]["start_step"] == 50 and child["summary"]["end_step"] == 70
     assert child["summary"]["time_ps"] == pytest.approx(0.07)
+    assert child["summary"]["initial_measurements"] == pytest.approx(
+        s["final_measurements"]
+    )
+    path = "/v1/jobs/" + child["id"] + "/tables/measurements"
+    assert [int(r["step"]) for r in client.get(path).json()["rows"]] == [60, 70]
+    (app.state.queue.root / job["id"] / "trajectory.dcd").write_bytes(b"corrupt")
+    assert "integrity" in wait(client, submit(client, extract))["error"]
     (app.state.queue.root / job["id"] / "restart.chk").write_bytes(b"corrupt")
     assert "integrity" in wait(client, submit(client, resume))["error"]
 
@@ -380,3 +431,32 @@ def test_artifact_quota_and_automatic_stride(client):
     assert failed["status"] == "failed" and "quota" in failed["error"]
     assert not failed["artifacts"]
     assert not (app.state.queue.root / failed["id"]).exists()
+
+
+@pytest.mark.native
+def test_minimization_trace(client):
+    import csv
+    import math
+
+    task = TASK | dict(operation="openmm.minimize", max_iterations=6)
+    url = submit(client, task | dict(trace_minimization=True))
+    job = wait(client, url)
+    assert job["status"] == "succeeded", job
+    rows = list(
+        csv.DictReader(
+            client.get(url + "/artifacts/minimization.csv").text.splitlines()
+        )
+    )
+    assert len(rows) == job["result"]["minimization_reports"] > 0
+    page = client.get(url + "/tables/minimization?limit=1").json()
+    assert page["rows"] == rows[:1]
+    assert page["next_offset"] == 1
+    assert [int(row["report"]) for row in rows] == list(range(1, len(rows) + 1))
+    assert all(math.isfinite(float(x)) for row in rows for x in row.values())
+    assert float(rows[-1]["system_kj_mol"]) == pytest.approx(
+        job["result"]["potential_kj_mol"], abs=0.01
+    )
+    assert all(float(row["penalty_kj_mol"]) == 0 for row in rows)
+    plain = wait(client, submit(client, task))
+    assert "minimization.csv" not in plain["artifacts"]
+    assert "minimization_reports" not in plain["result"]

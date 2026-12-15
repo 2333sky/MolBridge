@@ -12,7 +12,15 @@ from pydantic import (
 )
 
 Table = Literal[
-    "residues", "pairs", "rmsf", "observables", "gradients", "changes", "biases"
+    "residues",
+    "pairs",
+    "rmsf",
+    "observables",
+    "gradients",
+    "changes",
+    "biases",
+    "measurements",
+    "minimization",
 ]
 JobId = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
 Seed = Annotated[int, Field(ge=1, le=2147483647)]
@@ -258,6 +266,7 @@ class Energy(OpenMM):
 
 
 class Minimize(OpenMM):
+    trace_minimization: bool = False
     operation: Literal["openmm.minimize"]
     movable_residues: Residues | None = None
     max_iterations: int = Field(default=200, ge=1, le=5000)
@@ -280,6 +289,19 @@ class Segment(RequestModel):
 
 
 class Dynamics(OpenMM, Segment):
+    measurements: list[PointList] = Field(
+        default_factory=list,
+        max_length=64,
+        description="Passive MD distances (Å), angles and signed torsions (degrees). Adds no forces.",
+    )
+
+    @field_validator("measurements")
+    @classmethod
+    def check_measurements(cls, groups):
+        if any(len(set(row)) != len(row) for row in groups):
+            raise ValueError("Measurements need distinct atoms within each group")
+        return groups
+
     operation: Literal["openmm.md"]
     temperature_k: float = Field(default=300, ge=1, le=500)
     timestep_fs: float = Field(default=1, gt=0, le=2)
@@ -297,6 +319,14 @@ class Dynamics(OpenMM, Segment):
         if self.water and not self.minimize_iterations:
             raise ValueError("Minimize newly solvated systems before dynamics")
         return self
+
+
+class Frame(RequestModel):
+    """Extract a solute snapshot from a completed MD segment. Frames start at zero."""
+
+    operation: Literal["openmm.frame"]
+    parent_job_id: JobId
+    frame_index: int = Field(ge=0, lt=5000)
 
 
 class Resume(Segment):
@@ -324,7 +354,22 @@ class Pack(TMol):
         return self
 
 
+class Interaction(RequestModel):
+    left: Residues
+    right: Residues
+
+    @model_validator(mode="after")
+    def disjoint(self):
+        a, b = set(self.left), set(self.right)
+        if len(a) != len(self.left) or len(b) != len(self.right) or a & b:
+            raise ValueError("Interaction selections must be unique and disjoint")
+        if len(a) * len(b) > 8192:
+            raise ValueError("Choose at most 8192 cross-group pairs")
+        return self
+
+
 class Score(TMol):
+    interaction: Interaction | None = None
     operation: Literal["tmol.score"]
     per_residue: bool = False
     gradients: bool = False
@@ -362,6 +407,7 @@ Task = Annotated[
     Energy
     | Minimize
     | Dynamics
+    | Frame
     | Resume
     | Score
     | Batch

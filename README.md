@@ -6,7 +6,9 @@
 
 MolBridge makes [TMOL](https://github.com/RosettaCommons/tmol) and [OpenMM](https://github.com/openmm/openmm) available over a private network. Run the native computing engines on a Linux server; use Python, PyMOL, Mol* or an MCP-compatible agent from other machines without installing the engines locally.
 
-**Status: v0.3.0 · early research software.** Native CPU workflows and local HTTP/MCP integration have been tested. CUDA deployment is configurable but has not yet been validated on physical GPUs.
+**Status: v0.4.0 · early research software.** Native CPU workflows and local HTTP/MCP integration have been tested. CUDA deployment is configurable but has not yet been validated on physical GPUs.
+
+New in 0.4.0 — [CPU Compose deployment](docs/deploy.md#compose), passive MD measurements, solute frame extraction, optional minimization traces and TMOL group scores. See [release notes](docs/v0.4.md).
 
 ## Why MolBridge?
 
@@ -41,6 +43,7 @@ flowchart TD
 | `openmm.minimize` | Global or selected-region optimization, optional positional and geometric restraints |
 | `openmm.md` | Langevin dynamics, vacuum/implicit solvent or TIP3P/PME, optional pressure control; trajectories and observables |
 | `openmm.resume` | Continue a completed MD segment from its checkpoint |
+| `openmm.frame` | Extract an unboxed solute PDB from a zero-based trajectory frame |
 
 Structure inspection, geometry measurements, job references, undo/redo in the SDK editor, and artifact hashes support reproducible workflows. See the [API reference](docs/api.md) for parameters and limits; the [editing guide](docs/editing.md) explains the scientific meaning of selections and restraints.
 
@@ -122,7 +125,7 @@ The viewer integrations are scripts/modules, not standalone graphical applicatio
 
 ## Validation and limitations
 
-The repository reports **28 passing Python tests** in the v0.3 CPU environment. Validation includes native scoring and finite-difference gradients, residue substitutions, fixed-region optimization, short explicit-solvent MD with checkpoint continuation, DNA parameterization, and a preparameterized protein–ligand example. Headless PyMOL and Mol* parser round trips and local Streamable HTTP MCP were exercised.
+Validation includes native scoring and finite-difference gradients, residue substitutions, fixed-region optimization, short explicit-solvent MD with checkpoint continuation, DNA parameterization, and a preparameterized protein–ligand example. Headless PyMOL and Mol* parser round trips and local Streamable HTTP MCP were exercised.
 
 - Input is single-model PDB; mmCIF and arbitrary ligand parameterization are not implemented.
 - Nonstandard chemistry, metal coordination and covalent ligands require method-specific validation. The heme example tests component extraction, not metal-center energetics.
@@ -153,4 +156,4 @@ The Node test requires Node 18+. See [development](docs/development.md) for opti
 - [Validation and extension guide (中文)](docs/development.md)
 - [Related projects and architecture decisions (中文)](docs/research.md)
 
-The project has not yet selected a repository-wide license. Consult the respective upstream licenses before redistribution.
+MolBridge code is released under the [MIT License](LICENSE). Dependencies retain their own licenses. See [test structures](tests/data/README.md) for PDB provenance and citation details.

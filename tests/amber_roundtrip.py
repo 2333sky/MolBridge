@@ -57,6 +57,34 @@ with Client() as client:
         local["movable_atoms"] == 18
         and local["potential_kj_mol"] < local["initial_kj_mol"]
     )
+    assert local["residual_forces"]["mobile_particles"] == 18
+    ligand = list(amber.topology.residues())[-1]
+    atom = next(a for a in ligand.atoms() if a.element.symbol == "C")
+    contact = ["A:1:CA", "A:163:" + atom.name]
+    segment = client.wait(
+        client.submit(
+            task
+            | dict(
+                operation="openmm.md",
+                measurements=[contact],
+                minimize_iterations=10,
+                steps=4,
+                report_interval=2,
+            )
+        )["id"]
+    )
+    frame = client.wait(
+        client.submit(
+            dict(operation="openmm.frame", parent_job_id=segment["id"], frame_index=0)
+        )["id"]
+    )
+    reference = {"job_id": frame["id"]}
+    reading = client.geometry(reference, measurements=[contact])["measurements"][0]
+    first = client.table(segment["id"], "measurements")["rows"][0]
+    assert abs(reading["value"] - float(first["1_angstrom"])) < 0.002
+    replay = client.wait(client.submit(task | {"pdb": reference})["id"])
+    assert replay["summary"]["atoms"] == actual["atoms"]
+    print("Ligand frame", frame["summary"]["step"], reading["value"])
     try:
         client.wait(
             client.submit(
