@@ -13,3 +13,6 @@ job.json
 task.json
 minimized.pdb
 runs/
+
+node_modules/
+test-results/

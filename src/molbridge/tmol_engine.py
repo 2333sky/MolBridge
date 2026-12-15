@@ -184,9 +184,19 @@ def tmol_task(job, out, progress, parent):
     pose = load(job.pdb)
     labels = labels_for(pose)
     if isinstance(job, (Cartesian, Relax, Pack)):
-        result["initial_score"] = function.render_whole_pose_scoring_module(pose)(
-            pose.coords
-        ).item()
+        # Decompose the same initial evaluation for revision comparisons.
+        with torch.no_grad():
+            initial = function.render_whole_pose_scoring_module(pose)(
+                pose.coords, sum_terms=False
+            )[:, 0]
+        result["initial_score"] = initial.sum().item()
+        result["initial_weighted_terms"] = {
+            key.name: value
+            for key, value in zip(
+                function.all_score_types(), initial.tolist(), strict=True
+            )
+        }
+        del initial
         if isinstance(job, Pack):
             pose, result["packed_residues"] = pack(
                 job, pose, function, labels, progress

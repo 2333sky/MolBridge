@@ -25,6 +25,12 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: "22"
+      - name: Build Studio and test selection and geometry
+        working-directory: studio
+        run: |
+          npm ci
+          npm test
+          npm run build
       - name: Build the source distribution and wheel
         run: |
           python -m pip install uv

@@ -270,6 +270,9 @@ def test_tmol_real_proteins(client):
         movable_residues=["A:4", "A:5"],
         max_iterations=10,
     )
+    assert sum(minimized["initial_weighted_terms"].values()) == pytest.approx(
+        minimized["initial_score"], abs=0.001
+    )
     assert minimized["score"] < minimized["initial_score"]
 
     def frozen(pdb):

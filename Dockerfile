@@ -19,3 +19,26 @@ USER molbridge
 EXPOSE 8787
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 CMD ["python","-c","import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/health',timeout=4).close()"]
 CMD ["molbridge"]
+
+FROM node:24-bookworm-slim AS web
+# Keep dependency installation and bundling in one build layer, even on VFS.
+RUN --mount=type=bind,target=/repo \
+    --mount=type=secret,id=ca,target=/run/secrets/ca \
+    set -eu; \
+    if [ -f /run/secrets/ca ]; then export NODE_EXTRA_CA_CERTS=/run/secrets/ca; fi; \
+    mkdir -p /app/tests/data; \
+    cp -R /repo/studio /app/studio; \
+    cp /repo/tests/data/*.pdb /app/tests/data/; \
+    cd /app/studio; \
+    npm ci --no-fund --no-audit; \
+    npm run build
+
+FROM scratch AS studio-static
+COPY --from=web /app/studio/dist /
+
+FROM cpu AS studio
+COPY --from=web /app/studio/dist /opt/molbridge-studio
+ENV MOLBRIDGE_STUDIO_DIR=/opt/molbridge-studio
+
+# Keep plain docker build and the original Compose service headless.
+FROM cpu AS core

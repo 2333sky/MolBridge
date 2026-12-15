@@ -10,6 +10,12 @@ MolBridge makes [TMOL](https://github.com/RosettaCommons/tmol) and [OpenMM](http
 
 New in 0.4.0 — [CPU Compose deployment](docs/deploy.md#compose), passive MD measurements, solute frame extraction, optional minimization traces and TMOL group scores. See [release notes](docs/v0.4.md).
 
+## MolBridge Studio
+
+[Studio](docs/studio.md) is an optional, self-hosted Mol* workbench in this repository. Use the 3D viewport or sequence to select sites, run TMOL and OpenMM operations, compare aligned revisions, inspect contacts and export structures. The interface and deployment guide are in Chinese.
+
+After installing Core, run `npm --prefix studio ci` and `npm --prefix studio run build` with Node 24. Set `MOLBRIDGE_STUDIO_DIR="$PWD/studio/dist"` before starting `molbridge` with its normal token, then open [Studio](http://127.0.0.1:8787/studio/). Leave this variable unset for headless Core. The optional Compose override is `compose.studio.yaml`.
+
 ## Why MolBridge?
 
 - **Interactive modeling:** mutate residues, repack neighboring side chains, edit torsion angles and optimize selected regions.
@@ -121,7 +127,7 @@ The two engines use different energy models; the TMOL score is not an OpenMM ene
 | Mol* | Import [examples/molstar.mjs](examples/molstar.mjs) into an existing application; use a same-origin authenticated proxy. |
 | Python | `molbridge.client.Client` and `Editor`; no native calculation libraries required on clients. |
 
-The viewer integrations are scripts/modules, not standalone graphical applications. See [editing examples](docs/editing.md). For LAN access, prefer SSH forwarding or a TLS reverse proxy; do not expose a shared token or private structures over an untrusted network.
+The sample viewer integrations remain available independently of Studio. See [editing examples](docs/editing.md). For LAN access, prefer SSH forwarding or a TLS reverse proxy; do not expose a shared token or private structures over an untrusted network.
 
 ## Validation and limitations
 
@@ -131,7 +137,7 @@ Validation includes native scoring and finite-difference gradients, residue subs
 - Nonstandard chemistry, metal coordination and covalent ligands require method-specific validation. The heme example tests component extraction, not metal-center energetics.
 - Preparameterized nonperiodic Amber complexes require an administrator-approved topology matching the input atoms and bonds.
 - Short simulations validate the workflow, not equilibration or physical prediction accuracy.
-- CUDA hardware, multi-host TLS deployments, desktop GUI/WebGL behavior and production-scale load have not been validated.
+- CUDA hardware, multi-host TLS deployments, hardware-accelerated desktop rendering and production-scale load have not been validated.
 - Shared-token access is intended for a trusted research group, not a multi-tenant public service. Review retention, resource limits and network security before deployment.
 
 For reproduction instructions and numerical checks, see [validation records](docs/development.md).
