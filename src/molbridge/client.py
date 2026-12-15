@@ -30,8 +30,12 @@ class Client:
     def __exit__(self, *args):
         self.http.close()
 
-    def inspect(self, pdb):
-        return self.http.post("inspect", json={"pdb": pdb}).raise_for_status().json()
+    def inspect(self, pdb, *, format="pdb"):
+        return (
+            self.http.post("inspect", json={"pdb": pdb, "format": format})
+            .raise_for_status()
+            .json()
+        )
 
     def geometry(self, pdb, **query):
         return (
@@ -122,7 +126,10 @@ class Client:
 class Editor:
     """Single-client edit history. Each successful step can also serve as a branch point."""
 
-    def __init__(self, client, pdb):
+    def __init__(self, client, pdb, *, format="pdb"):
+        if format not in {"pdb", "cif"}:
+            raise ValueError("Unsupported input format")
+        self._original_format = format
         self.client = client
         self._history = [pdb]
         self._index = 0
@@ -131,23 +138,43 @@ class Editor:
     def current(self):
         return self._history[self._index]
 
+    @property
+    def format(self):
+        if isinstance(self.current, dict):
+            return "cif" if self.current.get("artifact", "").endswith(".cif") else "pdb"
+        return self._original_format
+
     def measure(self, **query):
+        if self.format == "cif":
+            raise ValueError("Geometry requires PDB input")
         return self.client.geometry(self.current, **query)
 
     def apply(self, operation="openmm.edit", *, timeout=900, on_update=None, **options):
         if operation in ("openmm.resume", "openmm.frame", "tmol.batch_score"):
             raise ValueError("Editor requires a single-structure task")
+        if self.format == "cif":
+            if not operation.startswith("tmol."):
+                raise ValueError("mmCIF requires a TMOL operation")
+            options["format"] = "cif"
         job = self.client.submit(dict(operation=operation, pdb=self.current, **options))
         done = self.client.wait(job["id"], timeout=timeout, on_update=on_update)
-        if "final.pdb" not in done["artifacts"]:
+        if operation == "tmol.score":
+            return done
+        ref = {"job_id": done["id"]}
+        if "final.cif" in done["artifacts"]:
+            ref["artifact"] = "final.cif"
+        elif "final.pdb" not in done["artifacts"]:
             raise ValueError("No editable output")
         if (
             self._index == 0
             and isinstance(self.current, str)
-            and "original.pdb" in done["artifacts"]
+            and f"original.{self.format}" in done["artifacts"]
         ):
-            self._history[0] = {"job_id": done["id"], "artifact": "original.pdb"}
-        self._history[self._index + 1 :] = [{"job_id": done["id"]}]
+            self._history[0] = {
+                "job_id": done["id"],
+                "artifact": f"original.{self.format}",
+            }
+        self._history[self._index + 1 :] = [ref]
         self._index += 1
         return done
 

@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .engines import ENGINES
 from .geometry import write_changes
-from .models import Edit, Frame, Pack, Resume, schema
+from .models import Edit, Frame, Pack, Resume, TMol, schema
 
 
 def describe(path):
@@ -57,7 +57,16 @@ def run(command, send):
     result = ENGINES[engine](job, out, progress, parent)
     result["engine_wall_s"] = time.perf_counter() - started
     result["molbridge_version"] = version("molbridge")
-    if isinstance(job, (Edit, Pack)):
+    if isinstance(job, TMol):
+        (out / f"original.{job.format}").write_text(job.pdb)
+        output = job.output_format or job.format
+        if isinstance(job, Pack):
+            result["changes"] = write_changes(
+                job.pdb, result[output], out, job.format, output
+            )
+        if output == "cif":
+            (out / "final.cif").write_text(result.pop("cif"))
+    elif isinstance(job, Edit):
         result["changes"] = write_changes(job.pdb, result["pdb"], out)
         (out / "original.pdb").write_text(job.pdb)
     if "pdb" in result:

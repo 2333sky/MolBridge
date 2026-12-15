@@ -12,7 +12,7 @@ New in 0.4.0 — [CPU Compose deployment](docs/deploy.md#compose), passive MD me
 
 ## MolBridge Studio
 
-[Studio](docs/studio.md) is an optional, self-hosted Mol* workbench in this repository. Use the 3D viewport or sequence to select sites, run TMOL and OpenMM operations, compare aligned revisions, inspect contacts and export structures. The interface and deployment guide are in Chinese.
+[Studio](docs/studio.md) is an optional, self-hosted Mol* workbench in this repository. Open text PDB or mmCIF in native Mol*, right-click a residue for TMOL actions, and compare or export revisions. The previous interface remains available at `/studio/?legacy` for OpenMM workflows. The interface and deployment guide are in Chinese.
 
 After installing Core, run `npm --prefix studio ci` and `npm --prefix studio run build` with Node 24. Set `MOLBRIDGE_STUDIO_DIR="$PWD/studio/dist"` before starting `molbridge` with its normal token, then open [Studio](http://127.0.0.1:8787/studio/). Leave this variable unset for headless Core. The optional Compose override is `compose.studio.yaml`.
 
@@ -133,7 +133,7 @@ The sample viewer integrations remain available independently of Studio. See [ed
 
 Validation includes native scoring and finite-difference gradients, residue substitutions, fixed-region optimization, short explicit-solvent MD with checkpoint continuation, DNA parameterization, and a preparameterized protein–ligand example. Headless PyMOL and Mol* parser round trips and local Streamable HTTP MCP were exercised.
 
-- Input is single-model PDB; mmCIF and arbitrary ligand parameterization are not implemented.
+- Single-structure TMOL accepts single-model PDB and text mmCIF. OpenMM and batch scoring require PDB. Arbitrary ligand parameterization is unsupported.
 - Nonstandard chemistry, metal coordination and covalent ligands require method-specific validation. The heme example tests component extraction, not metal-center energetics.
 - Preparameterized nonperiodic Amber complexes require an administrator-approved topology matching the input atoms and bonds.
 - Short simulations validate the workflow, not equilibration or physical prediction accuracy.

@@ -16,7 +16,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .engines import ENGINES
-from .models import Frame, Reference, Resume
+from .models import CifReference, Frame, Reference, Resume
 
 
 def available():
@@ -152,13 +152,13 @@ class Queue:
         self.events = {}
 
     def resolve(self, task):
-        if not isinstance(task.pdb, Reference):
+        if not isinstance(task.pdb, (Reference, CifReference)):
             return task
         key = task.pdb.job_id
         name = task.pdb.artifact
         path = self.artifact(key, name)
-        if path.stat().st_size > 1_000_000:
-            raise Conflict("Structure exceeds inline PDB limit")
+        if path.stat().st_size > (5242880 if name.endswith(".cif") else 1000000):
+            raise Conflict("Structure exceeds inline structure limit")
         raw = path.read_bytes()
         if (
             hashlib.sha256(raw).hexdigest()
@@ -196,7 +196,7 @@ class Queue:
                 raise Conflict("Frame index exceeds trajectory length")
             digest = meta["artifacts"][name]["sha256"]
         else:
-            if isinstance(task.pdb, Reference):
+            if isinstance(task.pdb, (Reference, CifReference)):
                 parent = task.pdb.job_id
                 options["source_artifact"] = task.pdb.artifact
                 task = self.resolve(task)

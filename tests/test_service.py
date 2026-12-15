@@ -463,3 +463,94 @@ def test_minimization_trace(client):
     plain = wait(client, submit(client, task))
     assert "minimization.csv" not in plain["artifacts"]
     assert "minimization_reports" not in plain["result"]
+
+
+def cif_sample(name):
+    import gemmi
+
+    structure = gemmi.read_structure(f"tests/data/{name}.pdb")
+    structure.setup_entities()
+    structure.assign_label_seq_id(True)
+    return structure.make_mmcif_document().as_string()
+
+
+def test_cif_validation(client):
+    data = {"format": "cif", "pdb": cif_sample("1UBQ")}
+    audit = client.post("/v1/inspect", json=data).json()
+    assert audit["mapping"]["residues"][5]["id"] == "A:6"
+    assert audit["residues"] == 76
+    assert client.post("/v1/jobs", json=TASK | data).status_code == 422
+    for text in ["data_empty", data["pdb"] + "\ndata_second\n", "data_bad\nloop_\n"]:
+        assert client.post("/v1/inspect", json=data | {"pdb": text}).status_code == 422
+
+
+@pytest.mark.native
+def test_cif_revisions(client):
+    source = cif_sample("1UBQ")
+
+    def run(pdb, operation, **options):
+        path = submit(
+            client, dict(operation=operation, pdb=pdb, format="cif", **options)
+        )
+        job = wait(client, path)
+        assert job["status"] == "succeeded", job["error"]
+        assert {"original.cif", "final.cif", "mapping.json"} <= job["artifacts"].keys()
+        assert "final.pdb" not in job["artifacts"]
+        return job
+
+    scored = run(source, "tmol.score", per_residue=True)
+    assert len(scored["result"]["residues"]) == 76
+    edited = run(
+        source,
+        "tmol.edit",
+        replacements=[dict(residue="A:6", expected="LYS", identity="SER")],
+    )
+    assert "changes.csv" in edited["artifacts"]
+    child = run(
+        {"job_id": edited["id"], "artifact": "final.cif"}, "tmol.edit", repack=["A:6"]
+    )
+    assert child["parent_id"] == edited["id"]
+
+
+@pytest.mark.native
+def test_cif_disulfide_global_repack(client):
+    data = dict(pdb=cif_sample("1CRN"), format="cif")
+    score = wait(client, submit(client, dict(**data, operation="tmol.score")))
+    assert score["status"] == "succeeded", score["error"]
+    assert score["result"]["score"] == pytest.approx(31.165, abs=0.1)
+    task = dict(**data, operation="tmol.edit", repack_all=True)
+    assert client.post("/v1/jobs", json=task | {"repack": ["A:1"]}).status_code == 422
+    job = wait(client, submit(client, task))
+    assert job["status"] == "succeeded", job["error"]
+    assert len(job["result"]["packed_residues"]) == 40
+
+
+def test_cif_author_keys(client):
+    text = """data_keys
+loop_
+_atom_site.label_asym_id
+_atom_site.auth_asym_id
+_atom_site.label_seq_id
+_atom_site.auth_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.label_comp_id
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+A LONG 1 -9 B GLY CA . 1 2 3
+"""
+
+    def inspect(text):
+        return client.post("/v1/inspect", json={"format": "cif", "pdb": text})
+
+    key = inspect(text).json()["mapping"]["residues"][0]
+    assert key["id"] == "LONG:-9B" and key["label_asym_id"] == "A"
+    for extra in [
+        "A LONG 1 -9 B GLY CA . 4 5 6",
+        "B LONG 2 -9 B GLY CB . 4 5 6",
+        "A LONG 1 -9 B GLY C A 4 5 6",
+        "A LONG 1 -9 B GLY C . nan 5 6",
+    ]:
+        assert inspect(text + extra + "\n").status_code == 422

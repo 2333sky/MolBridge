@@ -28,6 +28,10 @@ def inspect_pdb(text):
         entry["atoms"][line[12:16].strip()] = tuple(
             float(line[i : i + 8]) for i in (30, 38, 46)
         )
+    return inspect_records(residues)
+
+
+def inspect_records(residues):
     previous = None
     gaps = []
     missing = {}

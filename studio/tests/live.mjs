@@ -62,7 +62,7 @@ async function run(action) {
   return job;
 }
 try {
-  await page.goto(base + "/studio/");
+  await page.goto(base + "/studio/?legacy");
   await page.locator("canvas").first().waitFor();
   await ready();
   await click("分析");

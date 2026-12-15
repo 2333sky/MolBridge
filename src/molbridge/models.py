@@ -334,7 +334,36 @@ class Resume(Segment):
     parent_job_id: JobId
 
 
-class TMol(Structure):
+class CifReference(RequestModel):
+    job_id: JobId
+    artifact: Literal["final.cif", "original.cif"]
+
+
+class ModelingInput(RequestModel):
+    # Keep the historical field for backwards-compatible clients.
+    pdb: Annotated[str, Field(max_length=5242880)] | Reference | CifReference
+    format: Literal["pdb", "cif"] = "pdb"
+
+    @model_validator(mode="after")
+    def validate_source(self):
+        if isinstance(self.pdb, str):
+            if self.format == "cif":
+                from .cif import read_cif
+
+                if not self.pdb.isascii() or "\0" in self.pdb:
+                    raise ValueError("Expected ASCII mmCIF")
+                read_cif(self.pdb)
+            else:
+                if len(self.pdb) > 1000000:
+                    raise ValueError("PDB exceeds 1 MB")
+                check_pdb(self.pdb)
+        elif isinstance(self.pdb, CifReference) != (self.format == "cif"):
+            raise ValueError("Source artifact format mismatch")
+        return self
+
+
+class TMol(ModelingInput):
+    output_format: Literal["cif"] | None = None
     seed: Seed = 42
     optimize_hydrogens: bool = True
 
@@ -343,12 +372,17 @@ class Pack(TMol):
     operation: Literal["tmol.edit"]
     replacements: list[Replacement] = Field(default_factory=list, max_length=32)
     repack: Residues | None = None
+    repack_all: bool = False
     shell_angstrom: float = Field(default=0, ge=0, le=12)
     chi_iterations: int = Field(default=0, ge=0, le=200)
 
     @model_validator(mode="after")
     def check_edit(self):
         targets = [r.residue for r in self.replacements]
+        if self.repack_all:
+            if targets or self.repack or self.shell_angstrom:
+                raise ValueError("Global repack excludes local targets and shell")
+            return self
         if not (targets or self.repack) or len(set(targets)) != len(targets):
             raise ValueError("Provide unique replacements or residues to repack")
         return self

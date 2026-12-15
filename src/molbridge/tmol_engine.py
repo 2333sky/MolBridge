@@ -2,6 +2,7 @@
 
 import csv
 import io
+import json
 import os
 import random
 
@@ -108,15 +109,26 @@ def tmol_task(job, out, progress, parent):
     random.seed(job.seed)
     torch.manual_seed(job.seed)
 
+    fmt = getattr(job, "format", "pdb")
+
     def load(text):
-        audit = inspect_pdb(text)
+        if fmt == "cif":
+            from .cif import read_cif
+            from .inspection import inspect_records
+
+            records, _ = read_cif(text)
+            audit = inspect_records(records)
+            if audit["other_residues"]:
+                raise ValueError("Unsupported chemical components")
+        else:
+            audit = inspect_pdb(text)
         if audit["suspect_peptide_bonds"] or audit["missing_backbone"]:
             raise ValueError(
                 "Check backbone completeness and chain boundaries with /v1/inspect"
             )
         pose = tmol.pose_stack_from_file(
             io.StringIO(text),
-            "pdb",
+            fmt,
             device=device,
             optimize_hydrogens=job.optimize_hydrogens,
             packer_seed=job.seed,
@@ -126,6 +138,14 @@ def tmol_task(job, out, progress, parent):
             and pose.coords.device.index != torch.cuda.current_device()
         ):
             raise RuntimeError("TMOL coordinate tensor placed on unexpected device")
+        if fmt == "cif" and (
+            labels_for(pose) != list(records)
+            or any(
+                pose.block_type(0, i).name3 != r["name"]
+                for i, r in enumerate(records.values())
+            )
+        ):
+            raise ValueError("TMOL did not preserve mmCIF author identifiers")
         if pose.max_n_blocks != audit["residues"]:
             raise ValueError(
                 "TMOL changed the residue count. Check water, ions and unsupported residues"
@@ -267,5 +287,33 @@ def tmol_task(job, out, progress, parent):
         raise ValueError("Invalid coordinates")
     if device.type == "cuda":
         result["torch_peak_allocated_bytes"] = torch.cuda.max_memory_allocated(device)
-    result["pdb"] = tmol.file_from_pose_stack(pose, file_format="pdb")
+    output = job.output_format or fmt
+    result[output] = tmol.file_from_pose_stack(pose, file_format=output)
+    if output == "cif":
+        from .cif import read_cif
+
+        if fmt == "cif":
+            before, mapping = read_cif(job.pdb)
+        else:
+            from .geometry import atoms
+
+            before = {
+                k.rsplit(":", 1)[0]: {"name": v[0]} for k, v in atoms(job.pdb).items()
+            }
+            mapping = {"format": "pdb", "residues": list(before)}
+        after, output_mapping = read_cif(result[output])
+        expected = {k: v["name"] for k, v in before.items()}
+        if isinstance(job, Pack):
+            expected.update({r.residue: r.identity for r in job.replacements})
+        if (
+            expected != {k: v["name"] for k, v in after.items()}
+            or list(after) != labels
+        ):
+            raise ValueError("Output residue identity mismatch")
+
+        (out / "mapping.json").write_text(
+            json.dumps(
+                {"input": mapping, "output": output_mapping, "pose_order": labels}
+            )
+        )
     return result

@@ -1,8 +1,24 @@
 # MolBridge Studio
 
-Studio 是仓库内独立的 React / TypeScript 应用。浏览器本地完成选区、测量、叠合和绘图，Core 执行计算，管理队列和产物。所有前端依赖、字体及两个示例结构均打进静态文件，运行时无需连接第三方站点。Core 的 Python 包不依赖 Node 或浏览器。
+## 原生 Mol* 工作台
 
-![1UBQ 突变结果。粉色为输入侧链，黄色为当前选区，右侧为单次任务的评分和接触](studio.png)
+在 `/studio/` 使用 Open Files 或拖入 PDB、CIF、mmCIF 文本。右侧 Structure Tools 底部的 TMOL Modeling 面板列出可用结构，输入 Core 令牌后即可提交。浏览结构无需连接 Core。原生下载功能会访问选定的外部数据源。
+
+- 全局任务包括 Score、Relax、Minimize 和 Repack。全局 Repack 保持序列，排除二硫键位点。
+- 在三维视口右键短按单个标准残基，或在面板中用键盘选择残基。点击扇区设置参数，只有 Run 提交任务。Esc、点击外部或移动相机关闭罗盘。局部 Score 仍计算全局总分，小体系还会报告目标与其余残基的相互作用。
+- 邻域预览只按输入坐标估算。以结果中的实际重排名单为准。评分是 beta2016 加权分数，不能当作自由能。作业成功仅表示执行完成。
+- Score 保留当前结构。编辑产物通过 SHA-256 和身份核对后切换，可以 Undo、Redo 或从旧版本继续编辑。版本列表只存在于当前页面。逐残基分解限 1024 个残基，蓝色为负值，红色为正值，零值为中性色。可选择自动或固定对称范围，超出范围时按端点色显示。
+- 仅支持完整单模型非对称单元。请先处理替代构象、非标准组分及模糊编号。上游无法保留标识时作业失败。BCIF、组装体和多模型文件可在 Mol* 中查看。
+
+### Core 格式约定
+
+`POST /v1/inspect` 和单结构 TMOL 任务沿用 `pdb` 字段保存文本或产物引用，用 `format` 指明 `pdb`（默认）或 `cif`。例如 `{"operation":"tmol.score","format":"cif","pdb":{"job_id":"<id>","artifact":"final.cif"}}`。PDB 任务可传 `output_format: "cif"`。Studio 默认请求 CIF。原始文本保存在 `original.pdb` 或 `original.cif`，CIF 输出附带 `mapping.json`。计算结果不保留全部实验元数据。全局重排使用 `tmol.edit` 和 `repack_all: true`，不能同时指定局部选区或邻域。
+
+输入上限为 10,000 个原子，ASCII PDB 1,000,000 字节，ASCII mmCIF 5 MiB。默认 HTTP 请求上限仍为 2,000,000 字节。较大文件可设置 `MOLBRIDGE_REQUEST_BYTES=6291456` 并同步调整反向代理，注意 JSON 转义占用的空间。
+
+Python SDK 可通过 `Editor(client, text, format="cif")` 开始编辑，或从 PDB 输入调用 `editor.apply("tmol.edit", repack_all=True, output_format="cif")`。评分保留编辑指针，Undo 和 Redo 会还原相应的输入格式。
+
+在隔离的 CPU 服务中设置 `MOLBRIDGE_URL` 和 `MOLBRIDGE_TOKEN`，从 studio 目录运行 `node tests/native.mjs` 检查真实浏览器交互。旧版界面保留在 `/studio/?legacy`，下文的旧版操作和截图仅适用于该入口。
 
 ## 从源码启动
 
@@ -58,7 +74,7 @@ curl -fsS http://127.0.0.1:8787/studio/ | grep 'MolBridge Studio'
 
 覆盖文件只选择 studio 构建目标，复用原有数据卷、端口和 CPU 配置。单独使用 compose.yaml 保持无界面服务。生产升级前停写并备份数据卷，使用相同的两个 `-f` 参数执行 `down` 可停止服务并保留卷。只需静态站点时可用 `docker build --target studio-static --output type=local,dest=studio/dist .`，再配合独立的 Core。
 
-## 第一次编辑
+## 旧版工作台的第一次编辑
 
 1. 默认载入仓库的 1UBQ，或拖放本地 PDB。点选丝带或序列上的残基，Shift 或「+」追加与移除，点链标识选择整链。邻域模式先设半径，再点击中心，包含当前坐标中任一原子进入球体的整残基。丝带的拾取位置来自代表原子，精确选点请用球棍视图。
 2. 在「建模」查看选区和参数。Mutate 将所选位点替换为相同目标，最多 32 个。Repack 保留身份。重排半径按 TMOL 建模后的任一原子扩展，包含氢，与前端选区的坐标可能不同。检查结果中的允许重排集合。
@@ -70,7 +86,7 @@ curl -fsS http://127.0.0.1:8787/studio/ | grep 'MolBridge Studio'
 
 目前采用 Core 的单模型 ASCII PDB 契约，最多 1 MB、10000 个原子，排除 MODEL 记录、歧义编号及未处理的 altLoc。以 [示例来源](../tests/data/README.md) 为准，示例只含 ATOM 行。任意配体、金属位点、共价修饰、缺失片段和质子化状态需要独立审查。平台不会自动为任意化学组分赋参。避免将不同引擎或不同序列的分数直接解释为自由能、稳定性或活性变化。
 
-## 实现与调研
+## 旧版工作台的实现与调研
 
 | 资料 | 对 Studio 的具体影响 |
 | --- | --- |

@@ -19,6 +19,7 @@ flexcache==0.3
 flexparser==0.4
 frozendict==2.5.1
 fsspec==2026.9.0
+gemmi==0.7.5
 h11==0.16.0
 httpcore==1.0.9
 httpx==0.29.0

@@ -304,3 +304,19 @@ def test_amber_integrity_and_missing_gpu(client, tmp_path, monkeypatch):
     monkeypatch.setenv("OPENMM_PLATFORM", "invalid_device")
     with pytest.raises(RuntimeError, match="invalid_device"):
         result(client, "openmm.energy", UBQ)
+
+
+@pytest.mark.native
+def test_editor_cif_history(client):
+    editor = Editor(client, UBQ)
+    first = editor.apply("tmol.edit", repack=["A:6"], output_format="cif")
+    assert editor.current == {"job_id": first["id"], "artifact": "final.cif"}
+    assert editor.format == "cif"
+    score = editor.apply("tmol.score")
+    assert score["parent_id"] == first["id"]
+    assert editor.current["job_id"] == first["id"]
+    assert editor.undo()["artifact"] == "original.pdb"
+    assert editor.format == "pdb"
+    assert editor.redo()["artifact"] == "final.cif"
+    with pytest.raises(ValueError):
+        editor.apply("openmm.energy")
