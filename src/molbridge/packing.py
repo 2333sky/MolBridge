@@ -105,11 +105,14 @@ def pack(job, pose, function, labels, progress):
     return edited, [labels[i] for i in indices]
 
 
-def gradients(pose, function, labels, out):
+def score_with_gradients(pose, function, labels, out):
     import torch
 
     coords = pose.coords.detach().clone().requires_grad_(True)
-    total = function.render_whole_pose_scoring_module(pose)(coords).sum()
+    terms = function.render_whole_pose_scoring_module(pose)(coords, sum_terms=False)[
+        :, 0
+    ]
+    total = terms.sum()
     (grad,) = torch.autograd.grad(total, coords)
     if not torch.isfinite(grad).all():
         raise ValueError("Invalid TMOL derivative")
@@ -121,4 +124,4 @@ def gradients(pose, function, labels, out):
         for i, label in enumerate(labels):
             for j, atom in enumerate(pose.block_type(0, i).atoms):
                 writer.writerow([label + ":" + atom.name, *values[offsets[i] + j]])
-    return torch.linalg.vector_norm(grad, dim=-1).max().item()
+    return terms.detach(), torch.linalg.vector_norm(grad, dim=-1).max().item()

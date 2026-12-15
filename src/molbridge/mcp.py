@@ -58,7 +58,7 @@ def create_server(app=None):
     async def submit(
         task: Task, idempotency_key: str | None = None
     ) -> dict[str, object]:
-        """Queue inline PDB, reuse a final PDB via pdb={job_id: ...}, or resume MD by parent_job_id."""
+        """Queue inline PDB, reuse a final PDB via pdb={job_id: ...}, or use parent_job_id for MD resume and zero-based openmm.frame snapshots."""
         return await request(
             "POST",
             "jobs",

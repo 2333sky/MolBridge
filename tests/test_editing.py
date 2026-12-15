@@ -190,6 +190,12 @@ def test_local_minimum_and_restraint_energy(client):
     )
     assert refined["potential_kj_mol"] < refined["initial_kj_mol"]
     assert refined["movable_atoms"] == 22
+    residual = refined["residual_forces"]
+    assert residual["mobile_particles"] == 22
+    assert residual["max_atom"].startswith("A:6:")
+    rms = residual["rms_component_kj_mol_nm"]
+    assert 0 < rms <= residual["max_norm_kj_mol_nm"]
+    assert residual["rms_within_tolerance"] == (rms <= 10)
     before = atoms(pdb)
     for key, atom in atoms(refined["pdb"]).items():
         if not key.startswith("A:6:"):
@@ -269,6 +275,11 @@ def test_packing_gradients_and_cross_engine(client):
 
 
 def test_reject_paths_and_incompatible_parameters(client):
+    for task in [
+        dict(operation="tmol.score", interaction=dict(left=["A:6"], right=["A:6"])),
+        dict(operation="openmm.md", steps=1, measurements=[["A:1:N", "A:1:N"]]),
+    ]:
+        assert client.http.post("jobs", json=task | dict(pdb=UBQ)).status_code == 422
     for extra in [
         dict(forcefield={"amber_sha256": "../input"}),
         dict(forcefield={"amber_sha256": "0" * 64}, add_hydrogens=True),

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "molbridge"
-version = "0.3.0"
+version = "0.4.0"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -14,8 +14,10 @@ dependencies = ["pydantic>=2.11,<3", "httpx>=0.28,<1"]
 
 [project.optional-dependencies]
 server = ["fastapi>=0.115,<1", "uvicorn>=0.34,<1"]
-openmm = ["openmm==8.6.1", "pdbfixer==1.12.0"]
+openmm = ["openmm==8.6.1", "pdbfixer==1.12.0", "biotraj>=1.2.2,<2"]
 tmol = ["tmol==1.1.0"]
+cuda12 = ["tmol[cu12]==1.1.0", "openmm[cuda12]==8.6.1", "pdbfixer==1.12.0", "biotraj>=1.2.2,<2"]
+cuda13 = ["tmol[cu13]==1.1.0", "openmm[cuda13]==8.6.1", "pdbfixer==1.12.0", "biotraj>=1.2.2,<2"]
 mcp = ["mcp>=1.30,<2"]
 test = ["pytest>=8,<10", "ruff"]
 

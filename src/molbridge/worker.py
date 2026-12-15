@@ -6,11 +6,12 @@ import json
 import os
 import sys
 import time
+from importlib.metadata import version
 from pathlib import Path
 
 from .engines import ENGINES
 from .geometry import write_changes
-from .models import Edit, Pack, Resume, schema
+from .models import Edit, Frame, Pack, Resume, schema
 
 
 def describe(path):
@@ -25,17 +26,22 @@ def run(command, send):
     out = Path(command["out"])
     job = schema.validate_json(command["payload"])
     parent = None
-    if isinstance(job, Resume):
+    if isinstance(job, (Resume, Frame)):
         parent = out.parent / job.parent_job_id
-        for name in (
-            "system.xml",
-            "integrator.xml",
-            "protocol.json",
-            "final.pdb",
-            "restart.chk",
-        ):
+        files = (
+            ("preview.pdb", "observables.csv", "trajectory.dcd", "protocol.json")
+            if isinstance(job, Frame)
+            else (
+                "system.xml",
+                "integrator.xml",
+                "protocol.json",
+                "final.pdb",
+                "restart.chk",
+            )
+        )
+        for name in files:
             if describe(parent / name) != command["manifest"][name]:
-                raise ValueError("Checkpoint integrity failure: " + name)
+                raise ValueError("Parent artifact integrity failure: " + name)
     last = 0
 
     def progress(stage, completed=None, total=None):
@@ -47,7 +53,10 @@ def run(command, send):
         send({"progress": {"stage": stage, "completed": completed, "total": total}})
 
     engine = job.operation.split(".")[0]
+    started = time.perf_counter()
     result = ENGINES[engine](job, out, progress, parent)
+    result["engine_wall_s"] = time.perf_counter() - started
+    result["molbridge_version"] = version("molbridge")
     if isinstance(job, (Edit, Pack)):
         result["changes"] = write_changes(job.pdb, result["pdb"], out)
         (out / "original.pdb").write_text(job.pdb)

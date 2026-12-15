@@ -135,7 +135,7 @@ class Editor:
         return self.client.geometry(self.current, **query)
 
     def apply(self, operation="openmm.edit", *, timeout=900, on_update=None, **options):
-        if operation in ("openmm.resume", "tmol.batch_score"):
+        if operation in ("openmm.resume", "openmm.frame", "tmol.batch_score"):
             raise ValueError("Editor requires a single-structure task")
         job = self.client.submit(dict(operation=operation, pdb=self.current, **options))
         done = self.client.wait(job["id"], timeout=timeout, on_update=on_update)

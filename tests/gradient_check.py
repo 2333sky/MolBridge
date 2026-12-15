@@ -8,7 +8,7 @@ from pathlib import Path
 import tmol
 import torch
 
-from molbridge.packing import gradients
+from molbridge.packing import score_with_gradients
 from molbridge.tmol_engine import labels_for
 
 
@@ -22,7 +22,7 @@ def main():
     score = function.render_whole_pose_scoring_module(pose)
     labels = labels_for(pose)
     with tempfile.TemporaryDirectory() as folder:
-        gradients(pose, function, labels, Path(folder))
+        score_with_gradients(pose, function, labels, Path(folder))
         with (Path(folder) / "gradients.csv").open() as stream:
             dx = {r["atom"]: float(r["dx_score_per_A"]) for r in csv.DictReader(stream)}
     # Do not reload rounded PDBs or optimize hydrogens between perturbations.
