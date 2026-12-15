@@ -12,7 +12,14 @@ from pydantic import (
 )
 
 Table = Literal[
-    "residues", "pairs", "rmsf", "observables", "gradients", "changes", "biases", "measurements"
+    "residues",
+    "pairs",
+    "rmsf",
+    "observables",
+    "gradients",
+    "changes",
+    "biases",
+    "measurements",
 ]
 JobId = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
 Seed = Annotated[int, Field(ge=1, le=2147483647)]

@@ -3,6 +3,7 @@ on:
   push:
     branches: [main, "release/**"]
   pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -37,8 +38,17 @@ jobs:
       - name: Run native engines and client tests
         run: |
           source .venv/bin/activate
-          ruff check .
           node tests/viewer.mjs
           pytest -q --durations=10
           python tests/gradient_check.py
+      - name: Check optional integrations on release branches
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/release/')
+        run: |
+          source .venv/bin/activate
+          bash tests/live.sh
+      - name: Check formatting
+        if: always()
+        run: |
+          source .venv/bin/activate
+          ruff check .
           ruff format --diff .

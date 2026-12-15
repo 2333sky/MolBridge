@@ -2,8 +2,8 @@ import asyncio
 import csv
 import os
 import secrets
-from importlib.metadata import version
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from importlib.metadata import version
 from itertools import islice
 from typing import Annotated
 
