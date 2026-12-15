@@ -1,0 +1,44 @@
+name: CPU verification
+on:
+  push:
+    branches: [main, "release/**"]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  wheel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      OPENMM_CPU_THREADS: "2"
+      OMP_NUM_THREADS: "2"
+      OPENMM_PLATFORM: CPU
+      TMOL_DEVICE: cpu
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build the source distribution and wheel
+        run: |
+          python -m pip install uv
+          uv build
+          uv venv --python 3.12
+      - name: Install the built wheel in an isolated environment
+        run: |
+          wheel=$(echo dist/molbridge-*.whl)
+          uv pip install --torch-backend cpu -c constraints-cpu.txt "${wheel}[server,openmm,tmol,mcp,test]"
+          uv pip check
+      - name: Run native engines and client tests
+        run: |
+          source .venv/bin/activate
+          ruff check .
+          ruff format --check .
+          node tests/viewer.mjs
+          pytest -q --durations=10
+          python tests/gradient_check.py
