@@ -1,0 +1,4 @@
+services:
+  molbridge:
+    build:
+      target: studio

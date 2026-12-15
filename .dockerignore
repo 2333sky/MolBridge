@@ -6,3 +6,11 @@
 !pyproject.toml
 !README.md
 !LICENSE
+!studio/package.json
+!studio/package-lock.json
+!studio/tsconfig.json
+!studio/vite.config.ts
+!studio/index.html
+!studio/src/**
+!tests/data/1UBQ.pdb
+!tests/data/1CRN.pdb

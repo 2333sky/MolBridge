@@ -13,6 +13,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.routing import Route
+from starlette.staticfiles import StaticFiles
 
 from .geometry import geometry
 from .inspection import inspect_pdb
@@ -267,6 +268,12 @@ async def status(
 @app.delete("/v1/jobs/{job_id}")
 async def cancel(job_id: str, q: Store):
     return q.cancel(job_id)
+
+
+# Only expose an explicitly configured build directory. All /v1 routes
+# continue to require the same bearer token as headless deployments.
+if studio_dir := os.getenv("MOLBRIDGE_STUDIO_DIR"):
+    app.mount("/studio", StaticFiles(directory=studio_dir, html=True), name="studio")
 
 
 def main():

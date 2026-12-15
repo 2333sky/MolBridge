@@ -10,6 +10,16 @@ MolBridge 将 [TMOL](https://github.com/RosettaCommons/tmol) 和 [OpenMM](https:
 
 0.4.0 新增 [CPU 容器部署](docs/deploy.md#compose)、MD 被动测量、溶质选帧、可选最小化轨迹和 TMOL 组间评分。详见[版本说明](docs/v0.4.md)。
 
+## MolBridge Studio
+
+[启动与使用指南](docs/studio.md) · [实测记录](docs/studio.md#验证和复现)
+
+浏览器工作台通过 Mol* 三维拾取和序列联动选择原子、残基、链与空间邻域。连接 Core 后可以连续编辑、评分、撤销重做和叠合对比。前端在 `studio/` 中独立维护。
+
+![MolBridge Studio 实测截图](docs/studio.png)
+
+完成下方 Core 安装后，在根目录用 Node 24 执行 `npm --prefix studio ci` 和 `npm --prefix studio run build`。启动服务前设置 `export MOLBRIDGE_STUDIO_DIR="$PWD/studio/dist"`，打开 [Studio](http://127.0.0.1:8787/studio/)。不设置该变量即可独立运行 Core。
+
 ## 核心能力
 
 - **交互式分子建模**：残基突变、邻域侧链重排、二面角修改、局部结构优化。
@@ -129,7 +139,7 @@ TMOL 和 OpenMM 使用不同的能量模型。TMOL 分数不能换算为 OpenMM 
 | Mol* | 将 [examples/molstar.mjs](examples/molstar.mjs) 集成到现有应用，通过经过鉴权的同源代理访问 |
 | Python | `molbridge.client.Client` 和 `Editor`，无需安装原生计算引擎 |
 
-PyMOL 与 Mol* 目前提供的是扩展脚本及集成模块，并非完整独立 GUI。详细操作见 [编辑指南](docs/editing.md)。
+除 Studio 外，仍提供嵌入其他应用的 PyMOL 与 Mol* 示例。详细操作见 [编辑指南](docs/editing.md)。
 
 ## 科学验证与适用边界
 
@@ -139,7 +149,7 @@ PyMOL 与 Mol* 目前提供的是扩展脚本及集成模块，并非完整独�
 - 非标准化学体系、金属配位和共价配体需针对具体方法验证；血红素测试验证了组分提取，而非金属中心的计算准确性。
 - 预参数化 Amber 非周期复合物要求管理员提供审核过、与输入原子和化学键匹配的拓扑。
 - 短轨迹只用于验证计算流程，不能证明平衡、采样充分性或实验预测准确性。
-- 尚未完成 GPU 实机、多主机 TLS、实际桌面 GUI/WebGL 和生产负载验收。
+- 尚未完成 GPU 实机、多主机 TLS、桌面硬件加速渲染 和生产负载验收。
 - 共享令牌仅适用于互信科研小组，不是多租户公共服务；部署前应检查资源限制、保留期限和数据安全。
 
 具体数值、测试条件和复现命令见 [测试与验证](docs/development.md)。
